@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -98,7 +99,7 @@ var scrollTool = mcplib.NewTool("scroll",
 )
 
 var executeJsTool = mcplib.NewTool("execute_js",
-	mcplib.WithDescription("Execute JavaScript code in the page context"),
+	mcplib.WithDescription("Execute JavaScript code in the page context. NOTE: eval-based — fails on pages whose CSP forbids unsafe-eval (e.g. AWS sign-in). Use get_field_state / resync_input / click there instead."),
 	mcplib.WithString("expression",
 		mcplib.Description("JavaScript code to execute"),
 		mcplib.Required(),
@@ -106,6 +107,33 @@ var executeJsTool = mcplib.NewTool("execute_js",
 	mcplib.WithBoolean("return_value",
 		mcplib.Description("Whether to return the result of the last expression"),
 		mcplib.DefaultBool(true),
+	),
+)
+
+var getFieldStateTool = mcplib.NewTool("get_field_state",
+	mcplib.WithDescription("Read a form element's live DOM state: bounding rect (viewport coords), viewport-to-screen offset (add to rect to get OS screen coords), focus state, and value length for inputs. Works on CSP-strict pages where execute_js is blocked (static injection, no eval). focus:true focuses the element first — this activates password-manager inline menus. text_prefix finds a button by visible text prefix instead of a CSS selector. click:true clicks the matched element (synthetic click — fires JS click handlers, does NOT trigger password-manager autofill)."),
+	mcplib.WithString("selector",
+		mcplib.Description("CSS selector (e.g. input[type=password], iframe[src*=<ext-id>])"),
+		mcplib.Required(),
+	),
+	mcplib.WithString("text_prefix",
+		mcplib.Description("Match a button/submit element by visible text prefix instead of selector"),
+	),
+	mcplib.WithBoolean("focus",
+		mcplib.Description("Focus the element before reading state"),
+		mcplib.DefaultBool(false),
+	),
+	mcplib.WithBoolean("click",
+		mcplib.Description("Click the element after reading state"),
+		mcplib.DefaultBool(false),
+	),
+)
+
+var resyncInputTool = mcplib.NewTool("resync_input",
+	mcplib.WithDescription("Force framework (React) state sync for an input after password-manager autofill: reset the _valueTracker, re-set the current value through the native prototype setter, and dispatch input/change events. MAIN world, static injection (CSP-immune). Returns the final value length."),
+	mcplib.WithString("selector",
+		mcplib.Description("CSS selector of the input (e.g. input[type=password])"),
+		mcplib.Required(),
 	),
 )
 
@@ -486,6 +514,79 @@ func (s *Server) handleExecuteJs(ctx context.Context, req mcplib.CallToolRequest
 	}
 
 	return mcplib.NewToolResultText(fmt.Sprintf("Execution result: %v", resp.Data)), nil
+}
+
+func (s *Server) handleGetFieldState(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	args := req.GetArguments()
+
+	selector, _ := args["selector"].(string)
+	textPrefix, _ := args["text_prefix"].(string)
+	if selector == "" && textPrefix == "" {
+		return mcplib.NewToolResultError("selector or text_prefix is required"), nil
+	}
+
+	tabID, err := s.getActiveTabID(args)
+	if err != nil {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+	}
+
+	params := map[string]any{
+		"selector":    selector,
+		"text_prefix": textPrefix,
+	}
+	if focus, ok := args["focus"].(bool); ok {
+		params["focus"] = focus
+	}
+	if click, ok := args["click"].(bool); ok {
+		params["click"] = click
+	}
+	if all, ok := args["all"].(bool); ok {
+		params["all"] = all
+	}
+
+	resp, err := s.hub.SendCommand("get_field_state", params, tabID)
+	if err != nil {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+	}
+
+	if resp.Status == "error" {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
+	}
+
+	data, err := json.Marshal(resp.Data)
+	if err != nil {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+	}
+	return mcplib.NewToolResultText(string(data)), nil
+}
+
+func (s *Server) handleResyncInput(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	args := req.GetArguments()
+
+	selector, ok := args["selector"].(string)
+	if !ok || selector == "" {
+		return mcplib.NewToolResultError("selector is required"), nil
+	}
+
+	tabID, err := s.getActiveTabID(args)
+	if err != nil {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+	}
+
+	resp, err := s.hub.SendCommand("resync_input", map[string]any{"selector": selector}, tabID)
+	if err != nil {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+	}
+
+	if resp.Status == "error" {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
+	}
+
+	data, err := json.Marshal(resp.Data)
+	if err != nil {
+		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+	}
+	return mcplib.NewToolResultText(string(data)), nil
 }
 
 func (s *Server) handleWaitFor(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {

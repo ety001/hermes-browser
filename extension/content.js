@@ -34,6 +34,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'get_element_rect':
             sendResponse(getElementRect(params));
             break;
+        case 'get_field_state':
+            sendResponse(getFieldState(params));
+            break;
         default:
             sendResponse({
                 status: 'error',
@@ -243,6 +246,80 @@ function getElementRect(params) {
             height: rect.height,
         },
     };
+}
+
+// ─── Get Field State ──────────────────────────────────────────────────────
+// CSP-immune structured probe: works on pages whose CSP forbids eval
+// (execute_js fails there). Runs in the ISOLATED world — DOM state (rect,
+// focus, value length) is shared, but framework expandos like React's
+// _valueTracker are NOT visible here; use resync_input (MAIN world) for that.
+
+function getFieldState(params) {
+    const { selector, text_prefix = null, focus = false, click = false, all = false } = params;
+
+    if (all) {
+        // 全量输入框扫描：用于判断页面是否重建（所有可见输入框 value 均为空 = 新表单）
+        const els = [...document.querySelectorAll(selector || 'input, textarea')]
+            .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+        return {
+            status: 'success',
+            data: {
+                found: els.length > 0,
+                count: els.length,
+                items: els.map(el => ({
+                    tag: el.tagName.toLowerCase(),
+                    type: el.getAttribute('type') || '',
+                    value_len: (el.value || '').length,
+                })),
+            },
+        };
+    }
+
+    let el = null;
+    if (selector) {
+        el = findElement(selector, 0);
+    }
+    if (!el && text_prefix) {
+        const t = text_prefix.toLowerCase();
+        const candidates = [...document.querySelectorAll('button, input[type=submit], a[role=button], a')]
+            .filter(b => !b.disabled &&
+                         (b.textContent || '').trim().toLowerCase().startsWith(t));
+        // 隐藏容器里常有同名 0 面积按钮（AWS 页实测）：优先可见的
+        el = candidates.find(b => { const r = b.getBoundingClientRect();
+                                    return r.width > 0 && r.height > 0; })
+            || candidates[0] || null;
+    }
+    if (!el) {
+        return { status: 'success', data: { found: false } };
+    }
+
+    if (focus) {
+        try { el.focus({ preventScroll: false }); } catch (e) { /* legacy engines */ }
+    }
+
+    const rect = el.getBoundingClientRect();
+    const state = {
+        found: true,
+        tag: el.tagName.toLowerCase(),
+        rect: {
+            x: Math.round(rect.x), y: Math.round(rect.y),
+            w: Math.round(rect.width), h: Math.round(rect.height),
+        },
+        // viewport → OS screen coords: add these to rect.x/y
+        screen_off: {
+            x: window.screenX + Math.max(0, window.outerWidth - window.innerWidth),
+            y: window.screenY + Math.max(0, window.outerHeight - window.innerHeight),
+        },
+        focused: document.activeElement === el,
+    };
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        state.value_len = (el.value || '').length;
+    }
+    if (click) {
+        el.click();
+        state.clicked = true;
+    }
+    return { status: 'success', data: state };
 }
 
 // ─── Extract Content ──────────────────────────────────────────────────────

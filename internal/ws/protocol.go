@@ -40,6 +40,8 @@ const (
 	MethodSelectOption   = "select_option"
 	MethodLockTab        = "lock_tab"
 	MethodUnlockTab      = "unlock_tab"
+	MethodGetFieldState  = "get_field_state"
+	MethodResyncInput    = "resync_input"
 )
 
 // Error codes for typed error responses.

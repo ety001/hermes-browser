@@ -24,6 +24,7 @@ const BACKGROUND_METHODS = new Set([
     'navigate', 'screenshot', 'list_tabs', 'switch_tab',
     'new_tab', 'close_tab', 'get_cookies', 'lock_tab', 'unlock_tab',
     'execute_js',  // handled via MAIN world injection to bypass CSP
+    'resync_input', // MAIN world static injection (CSP-immune: no eval)
 ]);
 
 // Commands exempt from tab-lock enforcement
@@ -224,8 +225,48 @@ function getBackgroundHandler(method) {
         case 'close_tab': return handleCloseTab;
         case 'get_cookies': return handleGetCookies;
         case 'execute_js': return handleExecuteJs;
+        case 'resync_input': return handleResyncInput;
         default: return null;
     }
+}
+
+// ─── React valueTracker resync (MAIN world, static injection — CSP-immune) ─
+// Password managers autofill the DOM value but occasionally miss React's
+// onChange (the form then submits a stale/empty state — observed on AWS
+// CloudScape sign-in as "couldn't verify your sign-in credentials").
+// The fix (established on the VM 108 CDP flow): reset the tracker's cached
+// value, re-set the current value through the native prototype setter, and
+// dispatch input/change. Static func + args → no eval → page CSP cannot
+// block it (unlike execute_js, which is eval-based).
+
+async function handleResyncInput(tabId, params) {
+    const selector = params.selector;
+    if (!selector) {
+        throw { code: 'JS_EXECUTION_ERROR', message: 'selector is required' };
+    }
+    const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: (sel) => {
+            const f = document.querySelector(sel);
+            if (!f) return { found: false };
+            const desc = Object.getOwnPropertyDescriptor(
+                window.HTMLInputElement.prototype, 'value');
+            const v = f.value || '';
+            const tracker = f._valueTracker;
+            if (tracker) tracker.setValue('');
+            desc.set.call(f, v);
+            f.dispatchEvent(new Event('input', { bubbles: true }));
+            f.dispatchEvent(new Event('change', { bubbles: true }));
+            return { found: true, value_len: (f.value || '').length };
+        },
+        args: [selector],
+    });
+    const frame = results && results[0];
+    if (!frame || frame.result === undefined) {
+        throw { code: 'JS_EXECUTION_ERROR', message: 'No result from injected script' };
+    }
+    return frame.result;
 }
 
 // ─── Settings Persistence ─────────────────────────────────────────────────
@@ -290,6 +331,9 @@ async function handleBackgroundCommand(id, method, params, tabId) {
         switch (method) {
             case 'navigate':
                 data = await handleNavigate(tabId, params);
+                break;
+            case 'resync_input':
+                data = await handleResyncInput(tabId, params);
                 break;
             case 'screenshot':
                 data = await handleScreenshot(tabId, params);

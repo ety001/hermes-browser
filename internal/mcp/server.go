@@ -96,6 +96,8 @@ func (s *Server) registerTools() {
 	s.mcpS.AddTool(typeTool, s.handleType)
 	s.mcpS.AddTool(scrollTool, s.handleScroll)
 	s.mcpS.AddTool(executeJsTool, s.handleExecuteJs)
+	s.mcpS.AddTool(getFieldStateTool, s.handleGetFieldState)
+	s.mcpS.AddTool(resyncInputTool, s.handleResyncInput)
 	s.mcpS.AddTool(waitForTool, s.handleWaitFor)
 	s.mcpS.AddTool(getCookiesTool, s.handleGetCookies)
 	s.mcpS.AddTool(listTabsTool, s.handleListTabs)

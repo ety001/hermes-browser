@@ -43,7 +43,7 @@ func TestAllToolsRegistered(t *testing.T) {
 		"navigate", "screenshot", "get_content", "click", "type",
 		"scroll", "execute_js", "wait_for", "get_cookies", "list_tabs",
 		"switch_tab", "close_tab", "new_tab", "hover", "select_option",
-		"lock_tab", "unlock_tab",
+		"lock_tab", "unlock_tab", "get_field_state", "resync_input",
 	}
 
 	if len(tools) != len(expectedTools) {
@@ -174,6 +174,7 @@ func TestToolNamesMatchWSMethods(t *testing.T) {
 		"switch_tab": true, "close_tab": true, "new_tab": true,
 		"hover": true, "select_option": true,
 		"lock_tab": true, "unlock_tab": true,
+		"get_field_state": true, "resync_input": true,
 	}
 
 	s := newTestServer()
