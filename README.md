@@ -2,6 +2,15 @@
 
 MCP bridge for Hermes Agent to control a real Chrome browser through a Chrome Extension.
 
+## Documentation
+
+| Doc | Content |
+|-----|---------|
+| [docs/PRODUCT.md](docs/PRODUCT.md) | Product scope, full tool inventory (19), security model, config reference |
+| [docs/DESIGN.md](docs/DESIGN.md) | As-built architecture: tab targeting & lock semantics, background-tab behavior, concurrency model, error codes, ADRs — read before changing `extension/` or `internal/` |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Deploy/upgrade, troubleshooting, multi-agent coexistence (AWS auto auth), known issues & backlog |
+
+
 ## Architecture
 
 ```
@@ -20,12 +29,13 @@ MCP bridge for Hermes Agent to control a real Chrome browser through a Chrome Ex
                        │ WebSocket (ws://...:19876?token=...)
                        ▼
 ┌─ Chrome Extension (Manifest V3) ────────────────────┐
-│  background.js: command dispatcher                  │
+│  background.js: command dispatcher + tab lock       │
 │    ├─ Direct: navigate, screenshot, list_tabs,      │
 │    │  switch_tab, new_tab, close_tab,               │
-│    │  get_cookies, execute_js                       │
+│    │  get_cookies, execute_js, resync_input         │
 │    └─ Content Script: click, type, hover, scroll,   │
-│       select_option, get_content, wait_for          │
+│       select_option, get_content, wait_for,         │
+│       get_field_state                               │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -284,7 +294,7 @@ SESSION_ID=$(curl -s -i -X POST http://<SERVER_IP>:19875/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' \
   | grep -i "Mcp-Session-Id" | awk '{print $2}' | tr -d '\r')
 
-# List all 15 tools
+# List all 19 tools
 curl -s -X POST http://<SERVER_IP>:19875/mcp \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
@@ -301,9 +311,15 @@ curl -s -X POST http://<SERVER_IP>:19875/mcp \
 
 ---
 
-## MCP Tools (15)
+## MCP Tools (19)
 
-All registered as `<name>`. Hermes automatically prefixes with `mcp_browser_`.
+All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_browser_` (per server name).
+
+> **Tab targeting semantics:** every operation resolves a target tab as
+> `lock_tab` state > explicit `tab_id` (only tab-management tools expose it) > last opened tab > active tab.
+> Content operations work on background (non-active) tabs; `screenshot` requires the tab to be the
+> visible one and never auto-activates. Unlocked `navigate` always opens a NEW tab; with an active
+> lock it loads inside the locked tab. Details: [docs/DESIGN.md](docs/DESIGN.md) §3-§4.
 
 ### Tab Management
 
@@ -313,6 +329,8 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_browser_`.
 | `switch_tab` | `tab_id` (req) | `{switched, url, title}` |
 | `new_tab` | `url?` | `{tab_id, url, title}` |
 | `close_tab` | `tab_id?` | `{closed}` |
+| `lock_tab` | `tab_id?` (omit = lock visible tab) | `{locked, tab_id, url, title}` |
+| `unlock_tab` | (none) | `{locked, previous_tab_id}` |
 
 ### Navigation & Screenshot
 
@@ -352,6 +370,13 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_browser_`.
 |------|-----------|---------|
 | `get_cookies` | `url?`, `name?` | `[{name, value, domain, path, secure, httpOnly}]` |
 
+### CSP-strict pages (static injection, no eval)
+
+| Tool | Parameters | Returns |
+|------|-----------|---------|
+| `get_field_state` | `selector` (req) or `text_prefix`, `focus?`, `click?` | `{found, focused, rect{x,y,w,h}, screen_off{x,y}, tag, value_len}` — rect + screen_off = OS screen coords |
+| `resync_input` | `selector` (req) | `{found, value_len}` — fixes React `_valueTracker` desync after password-manager autofill |
+
 ### Error Codes
 
 | Code | Meaning | Suggested Action |
@@ -359,11 +384,14 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_browser_`.
 | `ELEMENT_NOT_FOUND` | CSS selector not matched | Check selector, use `wait_for` first |
 | `TIMEOUT` | Operation timed out | Increase timeout, check page state |
 | `NAVIGATION_ERROR` | Page navigation failed | Check URL, network, login |
-| `JS_EXECUTION_ERROR` | JavaScript threw | Fix expression syntax |
+| `JS_EXECUTION_ERROR` | JavaScript threw (incl. page CSP/Trusted Types rejecting eval, e.g. Gemini) | Use static-injection tools instead (`get_content`, `get_field_state`, `resync_input`) |
 | `TAB_NOT_FOUND` | Tab ID doesn't exist | Run `list_tabs` to refresh |
 | `TAB_CLOSED` | Tab was closed | Use a different tab |
-| `NO_EXTENSION_CONNECTED` | Extension disconnected | Check popup connection status |
-| `PERMISSION_DENIED` | Tab not active | `ensureTabActive` runs automatically |
+| `NO_EXTENSION_CONNECTED` | Extension disconnected (also during its 1-30s reconnect window) | Check popup connection status, retry shortly |
+| `PERMISSION_DENIED` | Restricted page (chrome:// etc. cannot be injected) | Use a regular http(s) page |
+| `TAB_NOT_VISIBLE` | `screenshot` target is not the visible tab of its window (never auto-activates) | `switch_tab` first |
+| `TAB_LOCKED` | `new_tab` called while a tab lock is active | `navigate` loads inside the locked tab, or `unlock_tab` first |
+| `NO_TAB` | `screenshot`/`execute_js` without a resolvable tab (refuses to guess) | `lock_tab` or pass `tab_id` |
 
 ---
 
@@ -392,7 +420,7 @@ make clean      # remove binary
 │   ├── config/config.go           # YAML + env + CLI config, token auto-gen
 │   ├── auth/auth.go               # Token validation, HTTP middleware
 │   ├── ws/                        # WebSocket protocol, hub, client, server
-│   └── mcp/                       # MCP server, 15 tool handlers
+│   └── mcp/                       # MCP server, 19 tool handlers
 ├── extension/                     # Chrome Extension (Manifest V3)
 │   ├── manifest.json
 │   ├── background.js              # Service Worker
@@ -401,6 +429,7 @@ make clean      # remove binary
 ├── configs/
 │   ├── config.yaml                # Dev config (auto-generated token)
 │   └── deploy.yaml                # Deployment config (fixed token)
+├── docs/                          # As-built product/design/operations docs
 ├── SKILL.md                       # Hermes Agent skill definition
 ├── Makefile
 └── README.md
@@ -420,6 +449,9 @@ make clean      # remove binary
 ### `execute_js` CSP error
 
 Reload the extension on `chrome://extensions/` — the fix uses `world: 'MAIN'` injection.
+Note: `world: 'MAIN'` bypasses the extension-side injection path restrictions, but pages with their
+own eval-blocking CSP / Trusted Types (e.g. gemini.google.com) still reject `execute_js`.
+Use `get_content` / `get_field_state` / `resync_input` (static injection) there instead.
 
 ### WebSocket connection fails
 
