@@ -98,6 +98,7 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 - `holder` 缺省或为空白时报 `Error: lease: holder must not be empty`；参数类型不对时报 `Error: <参数> must be …`（handler 逐参数校验，不静默丢弃）。
 - 租约同一时刻至多一条；TTL 到期即失效（惰性清理，无需持有者配合）；server 重启 = 租约释放。
+- 同一个 MCP 会话重复 `input_lease_acquire` 是幂等续租：返回原来的 `lease_id`，登记的 holder / purpose 不变（即使这次传了别的名字），只后移过期时刻；别的会话即使用同名 holder 也会得 `LEASE_HELD`——holder 只是登记信息。
 
 ## 3. 安全模型
 
@@ -138,9 +139,8 @@ input_lease:
   mode: "off"                   # off | advisory | strict；当前仅 off 生效（强制钩子随 P2 落地）
 ```
 
-- `input_lease` 段可整体省略（含升级前的旧配置文件）：缺的字段保留默认值。
+- `input_lease` 段可整体省略（含升级前的旧配置文件）：文件里没写的字段、以及整个段不存在，都保留默认值，所以升级前的配置文件原样可用。
 - 校验（文件与环境变量覆盖之后）：`mode` 必须是小写的 `off` / `advisory` / `strict`（错误 `input_lease.mode must be one of off, advisory, strict, got "<值>"`）；三个数值必须为正（错误 `input_lease.default_ttl_s must be positive, got <n>`，`max_ttl_s` / `max_wait_s` 同式）。不合法则启动失败。
-- 文件里没写的字段、以及整个段不存在，都保留默认值，所以升级前的配置文件原样可用。
 
 环境变量覆盖：`HB_` 前缀 + `_` 分层，如 `HB_TOKEN`、`HB_SERVER_HTTP_BIND`、`HB_WEBSOCKET_BIND`、`HB_BROWSER_DEFAULT_TIMEOUT`、`HB_LOGGING_LEVEL`、`HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`。环境变量在文件之后生效；三个数值变量非整数时按既有 `HB_*` 约定静默忽略（同 `HB_BROWSER_DEFAULT_TIMEOUT`），`HB_INPUT_LEASE_MODE` 是字符串、取值会过上面的校验。
 
@@ -156,10 +156,11 @@ stdio 模式：`server.http.bind` 留空时启用；stdin 为 terminal 时打印
 | `acquire --holder H [--purpose P] [--ttl S] [--wait S]` | 取得租约，并把 `lease_id` 写入 `~/.hermes-browser/lease/H.token` | 0 成功；75 被占（stderr 原样输出 `Error [LEASE_HELD]: …`，不写 token 文件） |
 | `adopt --holder H --lease-id ID` | 把 MCP 会话取得的租约登记到本地 token 文件（混合流程第 2 步）。校验是只读的：`input_lease_status` 带 `lease_id` 判定 `owner_is_caller` 且 holder 相符——**不用 renew 校验**，那会把租期改短 | 0；校验失败（无人持有 / 不是当前租约 / holder 不符）→ 1，不写文件 |
 | `exec --holder H [--purpose P] [--ttl S] [--wait S] [--lease-id ID] -- CMD…` | 先依次用 `--lease-id`、H 的本地 token 续租，都得不到当前租约再 acquire（`--wait` 默认 0）；成功后运行 CMD，期间每 `expires_in_s/3`（下限 1 秒）自动续租一次（续租失败不杀命令，结束后向 stderr 报告；得到 `LEASE_NOT_OWNER` 即停止续租）；**命令结束不释放**——结束需显式 `release`。验证通过的 token 会写入 H 的 token 文件 | CMD 自己的退出码（信号终止 128+信号号，无法启动 127）；75 被占（不执行 CMD） |
-| `release [--holder H] [--lease-id ID] [--force]` | 用 `--lease-id` 或 H 的本地 token 文件释放（成功与 `LEASE_NOT_OWNER` 都会清掉已失效的 token 文件） | 0 成功；无可用 token → 1 |
+| `release [--holder H] [--lease-id ID] [--force]` | 用 `--lease-id` 或 H 的本地 token 文件释放；token 来自文件时，成功与 `LEASE_NOT_OWNER` 都会清掉该文件（显式 `--lease-id` 不动任何文件） | 0 成功；`LEASE_NOT_OWNER`（stderr 原样输出）、无可用 token → 1 |
 
 - `--holder` 只允许 `[A-Za-z0-9_-]+`；token 文件 `~/.hermes-browser/lease/<holder>.token`（内容为 `lease_id`），文件 0600、目录 0700，每次写入都强制收紧（已存在但权限过宽的会被 chmod 回来）。
-- `release --force`（人工排障用）：先 `status` 取得**当前** holder，再读本机该 holder 的 token 文件去释放——依赖 CLI 与 server（及 holder）同用户。会话绑定租约（经 MCP 取得、无本地 token）**无法强制释放**：CLI 提示该租约将在 N 秒后过期并以 1 退出，只能等 TTL 到期。无人持有时输出 `no lease is currently held; nothing to release` 并退出 0。
+- `acquire` 对同名 holder **不是**续租：租约还在有效期内在本机再 `acquire --holder H`（哪怕 H 的 token 文件就是当前租约）得 75——CLI 每次调用都是新的 MCP 会话，`Acquire` 的幂等只按 MCP 会话识别。延长租期用 `exec`（凭 token 文件自动续租），或调 `input_lease_renew`（带 `lease_id`，或在持有租约的那个 MCP 会话里不带）。
+- `release --force`（人工排障用）：先 `status` 取得**当前** holder，再读本机该 holder 的 token 文件去释放——依赖 CLI 与 server（及 holder）同用户。会话绑定租约（经 MCP 取得、无本地 token）**无法强制释放**：CLI 输出 `lease: 该租约无本地 token，无法强制释放，将在 <n> 秒后过期` 并以 1 退出，只能等 TTL 到期（holder 名不含合法字符、不可能有 token 文件时同理，提示 `…名字不合法，没有本地 token 文件…`）。无人持有时输出 `no lease is currently held; nothing to release` 并退出 0；释放成功输出 `released holder <h> via its local token`。
 - 退出码含义：0 成功；75（`EX_TEMPFAIL`）= 租约被他人持有；1 = 用法 / 配置 / 鉴权 / 其它工具错误；`exec` 除被占外取 CMD 的退出码。
 - 降级（PLAN-INPUT-LEASE.md §3.7）：仅两种情况视为"租约系统不可用"——server 不认识工具（旧二进制，JSON-RPC `-32602` `tool '…' not found`）与连接不可达。此时 stderr 先打 `WARN: input lease unavailable, proceeding without lease`，下一行给原因（`the server predates the input_lease tools` 或 `server unreachable` 与底层错误），`exec` 照常执行 CMD（退出码取 CMD 的），其余子命令按成功退出。鉴权失败（401/403）与其它错误**不降级**，退出码 1——那是配置问题，应当暴露。
 - `-c` 指向不存在的文件同样报错退出（见 §4）：CLI 与 server 用同一条显式路径规则。

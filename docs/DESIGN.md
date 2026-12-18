@@ -99,13 +99,13 @@ lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 **状态机**（internal/lease/lease.go）：
 
 ```
-FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同会话重复 acquire（幂等续租）──► HELD（expires_at = now+TTL）
+FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同会话重复 acquire（幂等续租：lease_id 与登记的 holder / purpose 不变）──► HELD（expires_at = now+TTL）
   ▲                                     │
   └──────────release（持有者）───────────┘
                                         到期即失效（惰性清理：每个入口先判定，无后台 sweeper）
 ```
 
-- TTL 钳制到 `[10s, max_ttl_s]`（默认 120 / 600）；`wait_s` 钳制到 `[0, max_wait_s]`（默认上限 30——不变量 I7：单次调用不阻塞超过常见 MCP 客户端超时，更长的等待由驱动在客户端循环完成）。
+- TTL 钳制到 `[10s, max_ttl_s]`（`default_ttl_s` / `max_ttl_s` 默认 120 / 600）；`wait_s` 钳制到 `[0, max_wait_s]`（默认上限 30——不变量 I7：单次调用不阻塞超过常见 MCP 客户端超时，更长的等待由驱动在客户端循环完成）。
 - 过期是惰性的：没有后台 sweeper，每个入口（acquire / renew / release / status）先判定 `now >= expires_at` 再操作，所以租约在 `expires_at` 时刻即失效，无需持有者配合（R3）。
 - server 重启 = 租约释放（纯内存状态，R6）；持有者通过 renew 失败（`LEASE_NOT_OWNER`）感知。
 - 等待（`wait_s > 0`）不持锁：等待方停在广播 channel + 定时器（唤醒时刻 = min(等待截止, 当前租约过期时刻)）上，release / 过期 / 超时 / ctx 取消都能唤醒；多个等待方同时醒来时恰好一个拿到租约。
@@ -143,7 +143,7 @@ FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同
 | `TAB_NOT_VISIBLE` | background.js:518-525 | screenshot 目标不是窗口可见 tab | switch_tab 切过去再截（代码故意不自动激活） |
 | `TAB_LOCKED` | background.js:308-313 | 锁定期间调用 new_tab | 用 navigate 在锁定 tab 内加载，或先 unlock_tab |
 | `NO_TAB` | background.js:508-514 / 664-669 | screenshot / execute_js 无 tab 且无法解析（拒绝猜测用户激活 tab） | lock_tab 或传 tab_id |
-| `LEASE_HELD` | lease_tools.go（internal/lease `HeldError` 渲染） | 租约被他人持有：`Error [LEASE_HELD]: holder=<h> purpose=<p> expires_in_s=<n>`（acquire 非阻塞被拒；strict 模式下非持有者的前台变更调用也将返回它，P2） | 看 `expires_in_s` 决定是否等待（客户端循环，单次 wait_s ≤ 30）或与持有者协调；`input_lease_status` 可查 |
+| `LEASE_HELD` | lease_tools.go（internal/lease `HeldError` 渲染） | 租约被他人持有：`Error [LEASE_HELD]: holder=<h> purpose=<p> expires_in_s=<n>`（acquire 被拒——被他人占着，且 `wait_s` 的等待预算已用尽，缺省或 0 即立即返回；strict 模式下非持有者的前台变更调用也将返回它，P2） | 看 `expires_in_s` 决定是否等待（客户端循环，单次 wait_s ≤ 30）或与持有者协调；`input_lease_status` 可查 |
 | `LEASE_NOT_OWNER` | lease_tools.go（internal/lease `ErrNotOwner` 渲染） | renew / release 的调用方不是当前持有者——租约已过期、已释放、被他人接管或 server 重启过 | 重新 acquire；CLI 的 exec 会清掉来自文件的失效 token 并重取 |
 
 ## 6. 关键设计决策（ADR 摘要）
@@ -158,7 +158,7 @@ FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同
 | D6 | screenshot 不自动激活 tab | 同 D5；宁可报 TAB_NOT_VISIBLE 也不 steal focus | background.js:517-525 |
 | D7 | 未加锁 navigate 必开新 tab | 永不劫持用户当前页 | tools.go:237-270 |
 | D8 | lock_tab 双写（Go + Extension）且全局 | 单用户自用产品，简化实现；副作用见 §4.2，per-session 隔离列入 backlog | tools.go:728-757 |
-| D9 | 租约做在 server 内，而非独立锁文件 daemon | 唯一的跨会话前台驱动（sso-443-authorize.py）本就经本服务 MCP 通信，server 内单一实现即可被它遵守；一套代码同时提供 MCP 工具与 CLI 两个面，无实现分歧 | internal/lease + internal/mcp/lease_tools.go + internal/cli |
+| D9 | 租约做在 server 内，而非独立锁文件 daemon | 唯一的 crossdesk 侧驱动（sso-443-authorize.py）本就经本服务 MCP 通信，server 内单一实现即可被它遵守；一套代码同时提供 MCP 工具与 CLI 两个面，无实现分歧 | internal/lease + internal/mcp/lease_tools.go + internal/cli |
 | D10 | 租约必须带 TTL 且有下限（10s） | 持有者崩溃 / 会话被杀是常态，无 TTL 的锁是单点死锁；TTL 钳制 `[10s, max_ttl_s]`、惰性过期（无 sweeper）、server 重启即释放，系统自愈 | internal/lease/lease.go（clampTTL / expireLocked） |
 | D11 | 租约系统不可用时降级继续而非拒绝 | 仅两种形态（旧二进制的 `-32602` tool not found、连接层不可达）视为"不可用"：CLI 打 WARN 照常执行命令，租约缺失不放大为驱动失效；鉴权失败等配置问题必须暴露（退出 1，不降级） | internal/cli/classify.go（`degradedWarn` / `classify`） |
 | D12 | CLI 每条命令一个 MCP 会话，用后即删 | CLI 是"每命令一进程"的调用面：initialize → 工具调用 → Close；DELETE 经 `bearerTransport` 带凭证，server 侧会话即时回收，长会话不堆积（B14） | internal/cli/client.go（dialSession / Close / bearerTransport） |

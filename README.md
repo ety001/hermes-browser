@@ -316,7 +316,7 @@ curl -s -X POST http://<SERVER_IP>:19875/mcp \
 
 All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_browser_` (per server name).
 
-A `lease` CLI (`hermes-browser lease status|acquire|adopt|exec|release`) drives the same input lease from the browser machine's shell (exit codes 0/75/1, token files under `~/.hermes-browser/lease/`) — full reference in [docs/PRODUCT.md](docs/PRODUCT.md) §5.
+A `lease` CLI (`hermes-browser lease status|acquire|adopt|exec|release`) drives the same input lease from the browser machine's shell (exit codes 0 / 75 / 1, plus the command's own code for `exec`; token files under `~/.hermes-browser/lease/`) — full reference in [docs/PRODUCT.md](docs/PRODUCT.md) §5.
 
 > **Tab targeting semantics:** every operation resolves a target tab as
 > `lock_tab` state > explicit `tab_id` (only tab-management tools expose it) > last opened tab > active tab.
@@ -389,7 +389,7 @@ Pure server state (internal/lease + internal/mcp/lease_tools.go): these four nev
 | `input_lease_acquire` | `holder` (req), `purpose?`, `ttl_s?` (default 120, clamped 10–max_ttl_s), `wait_s?` (default 0, capped by max_wait_s 30) | `{lease_id, holder, expires_in_s}` | `Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` |
 | `input_lease_renew` | `ttl_s?`, `lease_id?` (token auth when given, session otherwise) | `{expires_in_s}` | `Error [LEASE_NOT_OWNER]: <reason>` |
 | `input_lease_release` | `lease_id?` | `{released: true}` | `Error [LEASE_NOT_OWNER]: <reason>` |
-| `input_lease_status` | `lease_id?` (when given, `owner_is_caller` is decided by that token alone) | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}` (`acquired_at` RFC3339, empty when free) | — (read-only, never blocks) |
+| `input_lease_status` | `lease_id?` (when given, `owner_is_caller` is decided by that token alone) | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}` (`acquired_at` RFC3339, empty when free) | — (read-only, never blocks; only a wrong-typed argument fails, with `Error: <arg> must be …`) |
 
 ### Error Codes
 
@@ -406,7 +406,7 @@ Pure server state (internal/lease + internal/mcp/lease_tools.go): these four nev
 | `TAB_NOT_VISIBLE` | `screenshot` target is not the visible tab of its window (never auto-activates) | `switch_tab` first |
 | `TAB_LOCKED` | `new_tab` called while a tab lock is active | `navigate` loads inside the locked tab, or `unlock_tab` first |
 | `NO_TAB` | `screenshot`/`execute_js` without a resolvable tab (refuses to guess) | `lock_tab` or pass `tab_id` |
-| `LEASE_HELD` | The input lease is held by someone else (`input_lease_acquire` rejected non-blocking) | Wait client-side (single `wait_s` ≤ 30) or coordinate with the holder; `input_lease_status` shows holder & remaining seconds |
+| `LEASE_HELD` | The input lease is held by someone else and `input_lease_acquire` did not get it — immediately when `wait_s` is 0 (the default), or after a positive `wait_s` ran out | Wait client-side (single `wait_s` ≤ 30) or coordinate with the holder; `input_lease_status` shows holder & remaining seconds |
 | `LEASE_NOT_OWNER` | The caller of `input_lease_renew`/`input_lease_release` is not the current holder (expired, released, taken over, or server restarted) | Re-acquire |
 
 ---
