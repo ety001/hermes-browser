@@ -21,7 +21,10 @@ import (
 // handlers below only translate between tool arguments/results and the
 // Manager API, and resolve the caller identity through sessionID(ctx)
 // (§3.2): a non-empty lease_id argument is a bearer token and wins,
-// otherwise the MCP session identity is used.
+// otherwise the MCP session identity is used. The Manager is the only
+// place that knows the current lease's token: status asks it (StatusFor)
+// whether a presented lease_id is the current one and never keeps a copy
+// of the token itself.
 //
 // mcp-go does not validate arguments against the tool schema (that is
 // opt-in and off here), so every argument is checked by the handler: a
@@ -71,7 +74,10 @@ var inputLeaseReleaseTool = mcplib.NewTool("input_lease_release",
 )
 
 var inputLeaseStatusTool = mcplib.NewTool("input_lease_status",
-	mcplib.WithDescription("Report who currently holds the foreground-input lease: held flag, holder, purpose, acquired_at (RFC3339, empty when free), expires_in_s and owner_is_caller (true only when the calling MCP session owns the lease — a lease held by token from another session shows false). Never blocks. Use it to decide whether to wait for input_lease_acquire or coordinate with the holder. Read tools never need the lease, so a held lease does not affect read-only work."),
+	mcplib.WithDescription("Report who currently holds the foreground-input lease: held flag, holder, purpose, acquired_at (RFC3339, empty when free), expires_in_s and owner_is_caller (true only when the call owns the lease — by MCP session identity by default; with lease_id, when that lease_id is the current lease's token: a presented token is authoritative, the same single rule input_lease_renew and input_lease_release authorize by). Never blocks and has no side effects. Use it to decide whether to wait for input_lease_acquire or coordinate with the holder; pass the lease_id returned by input_lease_acquire to check a token before registering it locally. Read tools never need the lease, so a held lease does not affect read-only work."),
+	mcplib.WithString("lease_id",
+		mcplib.Description("Token from input_lease_acquire. When given, owner_is_caller is decided by the token alone (session identity is ignored), so a fresh session can verify a lease it holds by token"),
+	),
 )
 
 // Result shapes: field names AND order follow §3.3 exactly; Go marshals
@@ -101,6 +107,10 @@ type leaseStatusResult struct {
 }
 
 // Handler implementations ----------------------------------------------------
+
+// The three mutating tools hand the caller's lease_id and session to the
+// Manager and render its answer; status is a read (StatusFor) that
+// decides owner_is_caller through the same authorization gate.
 
 func (s *Server) handleInputLeaseAcquire(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
@@ -173,7 +183,22 @@ func (s *Server) handleInputLeaseRelease(ctx context.Context, req mcplib.CallToo
 }
 
 func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-	st := s.leases.Status(sessionID(ctx))
+	leaseID, err := leaseArgString(req.GetArguments(), "lease_id")
+	if err != nil {
+		return leaseToolErr(err)
+	}
+
+	// owner_is_caller follows the Manager's single authorization gate
+	// (isOwner, internal/lease): a presented lease_id is a bearer token
+	// and is authoritative — with one given, the session identity is
+	// ignored entirely and the answer is "is this the current lease's
+	// token"; without one, the session identity decides. StatusFor
+	// takes that decision in the same critical section as the snapshot
+	// it reports, so the two can never disagree (no shadow copy of the
+	// current token on this Server: that would trail the Manager by
+	// the window between a mutation and its recording, and would miss
+	// lazy expiries altogether).
+	st := s.leases.StatusFor(leaseID, sessionID(ctx))
 
 	// A free lease comes back as the zero Status (lease.Manager.Status),
 	// so its zero AcquiredAt renders as "".

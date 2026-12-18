@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ety001/hermes-browser/internal/auth"
+	"github.com/ety001/hermes-browser/internal/cli"
 	"github.com/ety001/hermes-browser/internal/config"
 	"github.com/ety001/hermes-browser/internal/mcp"
 	"github.com/ety001/hermes-browser/internal/ws"
@@ -17,6 +18,15 @@ import (
 )
 
 func main() {
+	// 0. The lease CLI is dispatched before config.Load() so it never
+	// touches the server's flag set (P1-8): SplitLeaseArgs recognizes
+	// `lease …` and `-c/--config x.yaml lease …` (both -c spellings);
+	// every other invocation — including no arguments and --help — falls
+	// through to the server start below, unchanged.
+	if rest, ok := cli.SplitLeaseArgs(os.Args[1:]); ok {
+		os.Exit(cli.Run(rest, os.Stdout, os.Stderr))
+	}
+
 	// 1. Load configuration
 	cfg, err := config.Load()
 	if err != nil {
