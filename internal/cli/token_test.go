@@ -6,15 +6,26 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 // withTempHome points HOME at a fresh temp dir for the test's duration.
+// Every HB_* override is cleared as well: they apply on top of whatever
+// config file config.LoadFrom reads, so an exported HB_SERVER_HTTP_BIND or
+// HB_TOKEN in the developer's shell would silently send the real-server
+// tests' CLI calls — acquire, release --force — to THAT server instead of
+// the in-process one. (An empty value is "not set" for every override.)
 func withTempHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("HERMES_BROWSER_CONFIG", "") // keep the env from leaking a config in
+	for _, kv := range os.Environ() {
+		if name, _, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(name, "HB_") {
+			t.Setenv(name, "")
+		}
+	}
 	return home
 }
 
