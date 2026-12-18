@@ -93,12 +93,12 @@ ssh crossdesk 'pgrep -f sso-443-authorize' && echo "AWS auth running, wait" || e
 | switch_tab 接受科学计数法字符串 tab_id | ✅ |
 | get_content 截断（T2 部分） | ✅ 追加 `[content truncated]`（无 total_length 字段） |
 | waitForTabComplete 超时应 reject 而非 resolve（E1） | ✅ 现在 reject + TIMEOUT 码（background.js:496-502） |
+| B1：mcp 包 `s.lockedTabID`/`s.lastTabID` 多客户端数据竞争 | ✅ `mu sync.Mutex` + 访问器 `lockedTab`/`setLockedTab`/`lastTab`/`setLastTab`/`withTabState`（server.go），纯内存的读-判定-写原子；并发回归测试 `internal/mcp/concurrency_test.go`（PR #3、#5，2026-12-18）；CI 自 PR #2 起每次 push/PR 跑 `make lint` + `make test-race`。已知限制：`lock_tab`/`new_tab` 中 Go 侧状态写入与扩展往返交错，跨 I/O 不原子（既有行为，PLAN-INPUT-LEASE.md P2-3 消除）；扩展侧 lock 仍是浏览器级单值 |
 
 ### 5.2 未落地 backlog（按影响排序）
 
 | # | 项 | 影响 | 来源 |
 |---|----|------|------|
-| B1 | mcp 包 `s.lockedTabID`/`s.lastTabID` 加 mutex（现为无锁 int） | 多客户端并发数据竞争 | 代码审读 2026-12-18 |
 | B2 | lock 语义 per-session 化（按 MCP session ID 隔离，而非进程级单值） | 两个 agent 无法各自持锁，互相劫持 | 代码审读 + 44.3 实测 |
 | B3 | 工具暴露可选 `tab_id` 参数（内容类工具） | 免 lock 即可定向后台 tab（audit T5，当年提出未采纳） | audit |
 | B4 | lastTabID 兜底语义澄清或移除 | 跨客户端污染：A 的 new_tab 会被 B 的无参操作命中 | 代码审读（PLAN P2 随 B2 关闭：改为按会话） |
@@ -110,6 +110,7 @@ ssh crossdesk 'pgrep -f sso-443-authorize' && echo "AWS auth running, wait" || e
 | B10 | get_content 截断返回 total_length | LLM 判断信息完整性 | audit T2 |
 | B11 | 前台输入租约：`input_lease_acquire/renew/release/status` 工具 + `hermes-browser lease` CLI | 多 agent 共享前台时写序列互斥；TTL 自愈；持有者可查 | [PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) P1 |
 | B12 | 租约强制模式（advisory → strict）与 per-session lock 落地 | 未遵守的经 server 工具不再抢前台 | [PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) P2 |
+| B13 | 启用 mcp-go `server.WithRecovery()` 并补一条 panic 回归测试 | 现状：本仓库 `NewServer` 构造 `NewMCPServer` 未传任何 option（internal/mcp/server.go:33-36），而 v0.53.0 的 tool handler 中间件默认为空（mcp-go server/server.go:626）——tool handler panic 不被捕获，穿透 JSON-RPC dispatcher（server/hooks.go:139 注释）；StreamableHTTP 路径上 `HandleMessage` 同步跑在 HTTP handler goroutine 内（server/streamable_http.go:606），所以只落到 net/http 的按连接兜底：该连接被关闭，客户端得到 EOF 而非 JSON-RPC 错误响应，进程不退出、重连后原会话可继续（2026-12-18 以 mcp-go v0.53.0 实测）。建议：构造 server 时传 `server.WithRecovery()`（无参数；把 panic 转成 JSON-RPC `INTERNAL_ERROR`（-32603）错误响应，server/server.go:375-391）并补一条 panic 回归测试 | 审计 PR #4 时发现（2026-12-18） |
 
 ### 5.3 维护纪律
 

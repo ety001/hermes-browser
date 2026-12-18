@@ -232,7 +232,7 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 
 ## 4. 阶段计划
 
-顺序固定：**P0 → P1 → P1.5 → P2 →（P3 可选）**。P1 与 P0 之间无代码耦合，但 P0 必须先合并——租约的强制检查会读 `lockedTabID` 来给 `navigate` 分类，那块字段现在有数据竞争。
+顺序固定：**P0 → P1 → P1.5 → P2 →（P3 可选）**。P1 与 P0 之间无代码耦合，但 P0 必须先合并——租约的强制检查会读 `lockedTabID` 来给 `navigate` 分类，那块字段曾有数据竞争（B1 已随 P0 的 PR #3 修复）。
 
 ### P0 基线加固（B1）
 
@@ -481,7 +481,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P0-5 并发回归测试**
   新增 `internal/mcp/concurrency_test.go`：≥32 个 goroutine 混跑 `lock_tab`、`unlock_tab`、`new_tab`（命中 `TAB_LOCKED` 拒绝路径）与 `navigate` 句柄读取。
   DoD：`make test-race` 无 data race 报告。
-- [ ] **P0-6 文档同步**
+- [x] **P0-6 文档同步**
   `docs/OPERATIONS.md` §5.1 加一行"B1 已落地"；`docs/DESIGN.md` §4.2 表格首行的风险描述改为"已加 mutex"。
   DoD：文档与代码一致。
 - [ ] **P0-7 合并、发布、部署**
