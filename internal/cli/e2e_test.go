@@ -1,8 +1,9 @@
 // End-to-end tests through the production code path — no session seam.
 // Run → openSession → loadConfig → dialSession → the real mcp-go client,
-// against an in-process server built the way cmd/server/main.go builds it
+// against an in-process server built along cmd/server/main.go's lines
 // (mcp.NewServer → server.NewStreamableHTTPServer → auth.HTTPMiddleware on
-// /mcp). They pin what unit tests with a scripted session cannot see:
+// /mcp), minus production's 24h session-idle sweeper — see newE2EServer.
+// They pin what unit tests with a scripted session cannot see:
 // what the real client does with a real old binary, a real 401 / 403, a
 // real refused port and a real timeout (docs/PLAN-INPUT-LEASE.md §3.7 /
 // I3), and what it leaves behind on the server — one MCP session per CLI
@@ -125,8 +126,12 @@ func newE2EServer(t *testing.T, full bool) *e2eServer {
 	}
 
 	s := &e2eServer{sessions: &countingSessionManager{}}
-	// No WithSessionIdleTTL, exactly like cmd/server/main.go: nothing
-	// reclaims a session the client fails to terminate.
+	// Deliberately no WithSessionIdleTTL (production runs a 24h one via
+	// mcp.NewStreamableHTTPHandler, P1-9b): here nothing may reclaim a
+	// session the client fails to terminate, so a leak stays countable
+	// instead of disappearing a day later. A 24h TTL would not change
+	// these tests either way; the sweeper itself is pinned in
+	// internal/mcp (session_idle_test.go) and cmd/server.
 	h := server.NewStreamableHTTPServer(mcpS, server.WithSessionIdManager(s.sessions))
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", s.recording(auth.HTTPMiddleware(h, e2eToken)))
