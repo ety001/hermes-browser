@@ -1,13 +1,35 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
+
+// TestMain points HOME at a throwaway directory for the whole test binary.
+// resolveTokens writes ~/.hermes-browser/.token whenever no token is
+// configured, so a test that loads a config without one — or a code change
+// that makes a test's token disappear — must not be able to touch the
+// developer's real home. Tests that exercise the ~/.hermes-browser/config.yaml
+// level set HOME themselves (t.Setenv) on top of this.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "hermes-browser-config-test-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "TestMain: cannot create a throwaway HOME: %v\n", err)
+		os.Exit(1)
+	}
+	os.Setenv("HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
@@ -315,10 +337,10 @@ func loadInputLease(t *testing.T, yamlText string, env map[string]string) (Input
 // being stopped by the validation Load() runs afterwards, and an
 // environment override still applies on top of the file.
 //
-// Load() finds its file through -c or HERMES_BROWSER_CONFIG, and
-// findConfigPath re-registers the -c flag on every call, so Load() may be
-// called at most once per test process. This is that one call; P1-7 splits
-// out LoadFrom to lift the restriction.
+// Load() finds its file through -c or HERMES_BROWSER_CONFIG, and Load()
+// itself re-registers the -c flag on every call, so Load() may still be
+// called at most once per test process. This is that one call; the tests
+// that load a config more than once go through LoadFrom (P1-7).
 func TestLoadLegacyConfigWithoutInputLease(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	content := []byte(`
@@ -701,6 +723,355 @@ input_lease:
 		}
 		if !strings.Contains(err.Error(), path) {
 			t.Errorf("error should contain the path %q, got: %v", path, err)
+		}
+	})
+}
+
+// TestResolveConfigPathPrecedence gives every level its own file and checks
+// that each level wins over the ones below it. The home level is populated
+// in every subtest; each subtest picks the working directory and the
+// environment variable, so a returned path tells which level won.
+func TestResolveConfigPathPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	explicitPath := filepath.Join(dir, "explicit.yaml")
+	envPath := filepath.Join(dir, "env.yaml")
+	homeDir := filepath.Join(dir, "home")
+	cwdDir := filepath.Join(dir, "cwd")
+	emptyDir := filepath.Join(dir, "empty")
+	for _, p := range []string{explicitPath, envPath, filepath.Join(homeDir, ".hermes-browser", "config.yaml"), filepath.Join(cwdDir, "config.yaml")} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("token: \"x\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(emptyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+
+	t.Run("explicit wins over the environment variable", func(t *testing.T) {
+		t.Setenv("HERMES_BROWSER_CONFIG", envPath)
+		t.Chdir(emptyDir)
+		got, err := ResolveConfigPath(explicitPath)
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if got != explicitPath {
+			t.Errorf("expected %q, got %q", explicitPath, got)
+		}
+	})
+
+	t.Run("environment variable wins over the current directory", func(t *testing.T) {
+		t.Setenv("HERMES_BROWSER_CONFIG", envPath)
+		t.Chdir(cwdDir)
+		got, err := ResolveConfigPath("")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if got != envPath {
+			t.Errorf("expected %q, got %q", envPath, got)
+		}
+	})
+
+	t.Run("current directory wins over the home directory", func(t *testing.T) {
+		// Set but empty: that counts as "not set", so the conventional
+		// levels are searched and the empty value is never an error.
+		t.Setenv("HERMES_BROWSER_CONFIG", "")
+		t.Chdir(cwdDir)
+		got, err := ResolveConfigPath("")
+		if err != nil {
+			t.Fatalf("an empty HERMES_BROWSER_CONFIG counts as unset, got: %v", err)
+		}
+		if got != "config.yaml" {
+			t.Errorf("expected \"config.yaml\", got %q", got)
+		}
+	})
+}
+
+// TestResolveConfigPathSymlinks: the explicit check stats its path, which
+// follows symbolic links, so a link is judged by what it points at.
+func TestResolveConfigPathSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Symlink needs extra privileges on Windows")
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.yaml")
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.WriteFile(target, []byte("token: \"x\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(subdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	toFile := filepath.Join(dir, "to-file.yaml")
+	dangling := filepath.Join(dir, "dangling.yaml")
+	toDir := filepath.Join(dir, "to-dir.yaml")
+	for link, pointed := range map[string]string{toFile: target, dangling: filepath.Join(dir, "missing.yaml"), toDir: subdir} {
+		if err := os.Symlink(pointed, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("link to a regular file is accepted", func(t *testing.T) {
+		got, err := ResolveConfigPath(toFile)
+		if err != nil {
+			t.Fatalf("expected the link to be followed, got: %v", err)
+		}
+		if got != toFile {
+			t.Errorf("expected %q, got %q", toFile, got)
+		}
+	})
+
+	t.Run("dangling link is reported as missing", func(t *testing.T) {
+		_, err := ResolveConfigPath(dangling)
+		if err == nil || !strings.Contains(err.Error(), "config file not found: "+dangling) {
+			t.Errorf("expected a not-found error naming %q, got: %v", dangling, err)
+		}
+	})
+
+	t.Run("link to a directory is not a regular file", func(t *testing.T) {
+		_, err := ResolveConfigPath(toDir)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") || !strings.Contains(err.Error(), toDir) {
+			t.Errorf("expected a not-a-regular-file error naming %q, got: %v", toDir, err)
+		}
+	})
+
+	t.Run("the environment variable level follows the same rules", func(t *testing.T) {
+		t.Setenv("HERMES_BROWSER_CONFIG", dangling)
+		_, err := ResolveConfigPath("")
+		if err == nil || !strings.Contains(err.Error(), "config file not found: "+dangling) {
+			t.Errorf("expected a not-found error naming %q, got: %v", dangling, err)
+		}
+	})
+}
+
+// TestLoadFromFileErrors pins the two error wrappings of LoadFrom: the
+// message names the operation and the path, and the cause stays unwrappable.
+func TestLoadFromFileErrors(t *testing.T) {
+	t.Run("a path that cannot be read", func(t *testing.T) {
+		dir := t.TempDir() // a directory: ReadFile fails on it on every platform
+		_, err := LoadFrom(dir)
+		if err == nil || !strings.Contains(err.Error(), "reading config file "+dir) {
+			t.Fatalf("expected a reading error naming %q, got: %v", dir, err)
+		}
+		if errors.Unwrap(err) == nil {
+			t.Errorf("the cause should be wrapped with %%w, got: %v", err)
+		}
+	})
+
+	t.Run("a file that is not valid YAML", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "broken.yaml")
+		if err := os.WriteFile(path, []byte("token: [unclosed\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadFrom(path)
+		if err == nil || !strings.Contains(err.Error(), "parsing config file "+path) {
+			t.Fatalf("expected a parsing error naming %q, got: %v", path, err)
+		}
+		if errors.Unwrap(err) == nil {
+			t.Errorf("the cause should be wrapped with %%w, got: %v", err)
+		}
+	})
+}
+
+// TestLoadFromEnvOverridesFile pins the order inside LoadFrom when a file
+// and the environment both set a field: the environment wins, the fields
+// only the file sets survive, and a read_limit from the file is kept (only
+// 0 is replaced by the default).
+func TestLoadFromEnvOverridesFile(t *testing.T) {
+	t.Setenv("HB_TOKEN", "env-token")
+	t.Setenv("HB_BROWSER_DEFAULT_TIMEOUT", "5000")
+	clearInputLeaseEnv(t)
+	t.Setenv("HB_INPUT_LEASE_MAX_WAIT_S", "7")
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := []byte(`token: "file-token"
+websocket:
+  read_limit: 1024
+browser:
+  default_timeout: 1000
+input_lease:
+  default_ttl_s: 90
+  max_wait_s: 20
+  mode: advisory
+`)
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadFrom(path)
+	if err != nil {
+		t.Fatalf("expected the file to load, got: %v", err)
+	}
+	if cfg.Token != "env-token" || cfg.GetHTTPToken() != "env-token" || cfg.GetWebSocketToken() != "env-token" {
+		t.Errorf("expected the env token on every token field, got token %q, http %q, ws %q",
+			cfg.Token, cfg.GetHTTPToken(), cfg.GetWebSocketToken())
+	}
+	if cfg.Browser.DefaultTimeout != 5000 {
+		t.Errorf("expected the env timeout 5000 to beat the file's 1000, got %d", cfg.Browser.DefaultTimeout)
+	}
+	if want := leaseConfig(90, 600, 7, "advisory"); cfg.InputLease != want {
+		t.Errorf("expected InputLease %+v (the environment sets one field, the file the rest), got %+v", want, cfg.InputLease)
+	}
+	if cfg.WebSocket.ReadLimit != 1024 {
+		t.Errorf("expected the file's read_limit 1024 to be kept, got %d", cfg.WebSocket.ReadLimit)
+	}
+}
+
+// TestLoadFromRepeatable: LoadFrom keeps no state between calls — no flag
+// registration, no shared Config — so one process can load config files
+// again and again. (Load() cannot: it re-registers the -c flag and panics
+// on a second call.) This is what lets P1-8's CLI load its own config, and
+// what makes every LoadFrom test in this file possible.
+func TestLoadFromRepeatable(t *testing.T) {
+	// "" is "not set": the file tokens stay visible.
+	t.Setenv("HB_TOKEN", "")
+	clearInputLeaseEnv(t)
+
+	write := func(yamlText string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(yamlText), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	first := write("token: \"first-token\"\nbrowser:\n  default_timeout: 1000\n")
+	second := write("token: \"second-token\"\nbrowser:\n  default_timeout: 2000\n")
+
+	load := func(label, path, token string, timeout int) *Config {
+		t.Helper()
+		cfg, err := LoadFrom(path)
+		if err != nil {
+			t.Fatalf("%s: expected no error, got: %v", label, err)
+		}
+		if cfg.Token != token || cfg.Browser.DefaultTimeout != timeout {
+			t.Errorf("%s: expected token %q and timeout %d, got %q and %d",
+				label, token, timeout, cfg.Token, cfg.Browser.DefaultTimeout)
+		}
+		// Tokens are resolved on every call, from that call's values.
+		if cfg.GetHTTPToken() != token || cfg.GetWebSocketToken() != token {
+			t.Errorf("%s: expected resolved tokens %q, got http %q and ws %q",
+				label, token, cfg.GetHTTPToken(), cfg.GetWebSocketToken())
+		}
+		return cfg
+	}
+
+	cfg1 := load("first file", first, "first-token", 1000)
+	cfg2 := load("second file", second, "second-token", 2000)
+	load("first file again", first, "first-token", 1000)
+
+	if cfg1 == cfg2 {
+		t.Error("each call must return its own Config")
+	}
+	// Earlier results are not rewritten by later calls.
+	if cfg1.Token != "first-token" || cfg1.Browser.DefaultTimeout != 1000 || cfg1.GetHTTPToken() != "first-token" {
+		t.Errorf("the first result changed after later loads: token %q, timeout %d, http token %q",
+			cfg1.Token, cfg1.Browser.DefaultTimeout, cfg1.GetHTTPToken())
+	}
+}
+
+// TestLoadWiring pins the wiring of Load() itself — flag or environment →
+// ResolveConfigPath → LoadFrom — by running the real Load() in a child test
+// process. Load() registers -c on flag.CommandLine and panics on a second
+// registration, so it can run once per process at most; the one call this
+// process can make is taken by TestLoadLegacyConfigWithoutInputLease, whose
+// assertions are all satisfiable from the defaults plus the environment
+// alone. The child gets a fresh flag set, a throwaway HOME and working
+// directory, and — for the flag route — rewritten os.Args, because go
+// test's own flag parsing rejects an unknown -c before any test runs.
+func TestLoadWiring(t *testing.T) {
+	if out := os.Getenv("HERMES_BROWSER_TEST_LOAD_OUT"); out != "" {
+		// Child process: exactly one Load() call, its outcome written to out.
+		if c := os.Getenv("HERMES_BROWSER_TEST_LOAD_C"); c != "" {
+			os.Args = []string{os.Args[0], "-c", c}
+		}
+		var result string
+		if cfg, err := Load(); err != nil {
+			result = "error: " + err.Error()
+		} else {
+			result = fmt.Sprintf("token=%s timeout=%d http=%s ws=%s", cfg.Token, cfg.Browser.DefaultTimeout, cfg.GetHTTPToken(), cfg.GetWebSocketToken())
+		}
+		if err := os.WriteFile(out, []byte(result), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	exe, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	workDir := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("token: \"file-token\"\nbrowser:\n  default_timeout: 1234\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The child's environment is built from scratch: nothing inherited
+	// (no HB_*, no HERMES_BROWSER_CONFIG) and a HOME nothing else uses, so
+	// the token a default load generates never lands in the real one.
+	baseEnv := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	for _, k := range inputLeaseEnvVars {
+		baseEnv = append(baseEnv, k+"=")
+	}
+
+	// load runs Load() once in a child with the given extra environment and
+	// returns what the child observed.
+	load := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		out := filepath.Join(t.TempDir(), "result")
+		cmd := exec.Command(exe, "-test.run=^TestLoadWiring$")
+		cmd.Dir = workDir
+		cmd.Env = append(append([]string{}, baseEnv...), extra...)
+		cmd.Env = append(cmd.Env, "HERMES_BROWSER_TEST_LOAD_OUT="+out)
+		combined, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("the child's Load() run failed: %v\n%s", err, combined)
+		}
+		result, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatalf("the child wrote no result (%v):\n%s", err, combined)
+		}
+		return string(result)
+	}
+
+	const want = "token=file-token timeout=1234 http=file-token ws=file-token"
+
+	t.Run("-c flag", func(t *testing.T) {
+		if got := load(t, "HERMES_BROWSER_CONFIG=", "HERMES_BROWSER_TEST_LOAD_C="+configPath); got != want {
+			t.Errorf("expected %q, got %q", want, got)
+		}
+	})
+
+	t.Run("HERMES_BROWSER_CONFIG", func(t *testing.T) {
+		if got := load(t, "HERMES_BROWSER_CONFIG="+configPath); got != want {
+			t.Errorf("expected %q, got %q", want, got)
+		}
+	})
+
+	t.Run("-c pointing at a missing file is an error", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing.yaml")
+		if got, want := load(t, "HERMES_BROWSER_CONFIG=", "HERMES_BROWSER_TEST_LOAD_C="+missing),
+			"error: config file not found: "+missing; got != want {
+			t.Errorf("expected %q, got %q", want, got)
+		}
+	})
+
+	t.Run("no file anywhere loads the defaults and generates a token", func(t *testing.T) {
+		fields := strings.Fields(load(t, "HERMES_BROWSER_CONFIG="))
+		if len(fields) != 4 || fields[0] != "token=" || fields[1] != "timeout=30000" {
+			t.Fatalf("expected 'token= timeout=30000 http=… ws=…' (no configured token, default timeout), got %q", fields)
+		}
+		// The top-level token stays empty; each transport gets the same
+		// generated token (32 random bytes as hex).
+		token := strings.TrimPrefix(fields[2], "http=")
+		if len(token) != 64 || fields[3] != "ws="+token {
+			t.Errorf("expected one generated 64-hex-character token on both transports, got %q", fields)
 		}
 	})
 }
