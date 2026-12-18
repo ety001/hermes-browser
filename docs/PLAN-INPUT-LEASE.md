@@ -148,7 +148,7 @@ acquire 时若被他人持有：wait_s>0 则阻塞等待（持有者 release/过
 | 工具 | 参数 | 成功返回 | 被占时返回 |
 |------|------|---------|-----------|
 | `input_lease_acquire` | `holder`（必填）、`purpose`、`ttl_s`（默认取配置）、`wait_s`（默认 0，上限取 `max_wait_s`，默认 30；原因见 §3.5） | `{lease_id, holder, expires_in_s}` | `Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` |
-| `input_lease_renew` | `ttl_s`、`lease_id?` | `{expires_in_s}` | `Error [LEASE_NOT_OWNER]` 或 `LEASE_HELD`（已被他人取得） |
+| `input_lease_renew` | `ttl_s`、`lease_id?` | `{expires_in_s}` | `Error [LEASE_NOT_OWNER]: …`（已被他人取得时 reason 指名当前持有者，无人持有时为 `no lease is currently held`；与 §3.8、§5.1 的"renew 失败即重取"一致） |
 | `input_lease_release` | `lease_id?` | `{released: true}` | `Error [LEASE_NOT_OWNER]` |
 | `input_lease_status` | — | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}` | — |
 
@@ -516,13 +516,15 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   覆盖对照（语义 → 用例名，新增用例加 ★）：取得（空闲时成功、字段正确）→ `TestAcquireIdleSetsAllFields`★ + `TestSmoke`；续租推迟过期（ID 与登记信息不变、过期时刻 = now+ttl、越过原过期时刻仍有效）→ `TestRenewPushesExpiryKeepsIdentity`★ + `TestSmoke`；过期后他人可取得（惰性；下一次访问判定，每个入口各自作为过期后的第一次访问）→ `TestExpiredLeaseTakenByNextCaller`★ + `TestStatusExpiresInSecsAtBoundary` + `TestAcquireWaitWakesOnLeaseExpiry`；非持有者续租/释放被拒 → `TestErrorTypes` + `TestAuthPaths`；release 唤醒等待方 → `TestAcquireWaitWakesOnReleaseAndStopsTimer` + `TestAcquireWaitWakesOnReleaseInsideSnapshotWindow`；租约提前过期时等待方在过期时刻被唤醒 → `TestAcquireWaitWakesOnLeaseExpiry`；`wait` 超时返回持有者信息 → `TestAcquireWaitTimeoutReportsHolder`；重复 acquire 幂等（同 ID、过期后移）→ `TestAuthPaths`；TTL/wait 钳制 → `TestClampTTL` + `TestClampWait`；token/会话两种鉴权（空会话永不相等）→ `TestAuthPaths`；无人持有 renew/release → `TestErrorTypes` + `TestExpiredLeaseTakenByNextCaller`★（从未持有）；Status（任何会话可读、owner_is_caller 相反、无人持有时零值）→ `TestAuthPaths` + `TestStatusExpiresInSecsAtBoundary`；并发恰好一个成功（64 goroutine，`-race`）→ `TestConcurrentAcquireExactlyOneWins`。
   审计记录（2026-12-18）：变异验证（仓库外副本，`go test -race`）在原提交上发现三个存活变异——`Renew`、`Release` 各自作为过期后的第一次访问时去掉惰性清理（原用例先调 `Status` 完成清理，二者只见过已清空的 Manager）、`Renew` 忽略 `ttl` 参数（原只有真实时钟下的相对断言）。修复：`TestExpiredLeaseTakenByNextCaller` 改为每个入口（`Status`、`Renew`、`Release` 各两种调用方，`Acquire` 两种）分别作为过期后第一次访问的子测试；新增 `TestRenewPushesExpiryKeepsIdentity`；`TestAuthPaths` 补"任何会话可读"与无人持有时的零值。修复后 18 项定向变异（含 `expireLocked` 空操作、`Acquire` 不设置 Purpose / OwnerSession、过期后旧持有者续租）与 P1-2 的 18 项变异全部被杀；去掉 `Acquire` 的互斥锁时 64 goroutine 用例报 `DATA RACE`。
 - [x] **P1-4 注册 4 个 MCP 工具与 handler**
-  `internal/mcp/tools.go`：定义 `input_lease_acquire`（`holder` 必填、`purpose`、`ttl_s`、`wait_s`）、`input_lease_renew`（`ttl_s`、`lease_id`）、`input_lease_release`（`lease_id`）、`input_lease_status`，并在 `registerTools` 注册；`Server` 增加 `leases *lease.Manager`，`NewServer` 用配置构造。
+  `internal/mcp/lease_tools.go`（工具定义与 handler；`registerTools` 在 `server.go`）：定义 `input_lease_acquire`（`holder` 必填、`purpose`、`ttl_s`、`wait_s`）、`input_lease_renew`（`ttl_s`、`lease_id`）、`input_lease_release`（`lease_id`）、`input_lease_status`，并在 `registerTools` 注册；`Server` 增加 `leases *lease.Manager` 与时钟 `now`，`NewServer` 用配置构造（Manager 与工具读同一个时钟）。
   错误文本固定为 `Error [LEASE_HELD]: holder=<h> purpose=<p> expires_in_s=<n>` 与 `Error [LEASE_NOT_OWNER]: …`。
   DoD：4 个工具不向扩展发任何 WS 命令（扩展断连时仍可用）。
+  审计记录（2026-12-18）：原实现用 `args["x"].(float64)` 式的断言取参，类型不对的参数被静默当成"没传"——`ttl_s: "60"` 落到默认 TTL，`wait_s: "5"` 把阻塞调用变成立即返回 `LEASE_HELD`，类型错误的 `lease_id` 让持有者自己的 renew / release 悄悄改走会话鉴权（§3.2 要求给了 `lease_id` 就只按 token 校验），`holder: 42` 报成"holder 为空"。另外 `int(1e308)` 是未定义结果的转换：amd64 生成 `CVTTSD2SI`，实测溢出为最小 int（落到默认 TTL），arm64 生成的是饱和的 `FCVTZSD`（会落到最大值），行为随平台而变；`expires_in_s` 用墙上时钟算，与 Manager 的时钟是两个来源。修复：handler 逐参数校验类型（mcp-go 的 schema 校验是可选项，本服务未启用），类型不对返回 `Error: <参数> must be …`；秒数先四舍五入到整秒再饱和到 int32，区间钳制仍由 `internal/lease` 完成；`holder` 去首尾空白；`Server.now` 是 Manager 与工具共用的时钟。补测试：完整输出字符串的契约用例（冻结时钟，`lease_id` 以 32 位 hex 模式代入）、异常输入与数值边界、单次阻塞上限（`max_wait_s=1` 时 `wait_s=100` 约 1 秒返回）、带假扩展的"零 WS 帧"用例（含对照）；40 项变异（仓库外副本，`go test -race`）全部被杀。
 - [x] **P1-5 更新既有工具测试**（已并入 P1-4 的 PR，无独立 PR）
   `internal/mcp/server_test.go`：`TestAllToolsRegistered` 的名单 19 → 23；**`TestToolNamesMatchWSMethods` 会因为租约工具没有 WS 方法而失败**——增加 `serverLocalTools` 集合（4 个租约工具）并在断言中排除；`TestToolDescriptions`、`TestToolRequiredParams`、`TestToolOptionalParams`、`TestToolHandlerExists` 覆盖新工具。
   并入原因：注册新工具会立刻打红既有测试，PR 不能带红测试，所以随 P1-4 一起改绿。
   DoD：`make test` 全绿。
+  审计记录（2026-12-18）：`TestToolRequiredParams` 原先只断言"列出的参数存在且 `Required` 非空"，没有断言 `holder` 确实在 `Required` 里，也没覆盖 renew / release。现改为 `Required` 与清单精确相等；`TestToolOptionalParams` 断言可选参数不在 `Required` 中且带类型；新增 `TestInputLeaseToolSchema`（四个工具的参数名、JSON 类型、必填集合与 handler 已挂载）和 `TestServerLocalToolsAreTheLeaseTools`（排除集恰好是四个已注册的租约工具，防止以后有工具被悄悄排除在 WS 方法检查之外）；`TestInputLeaseToolDescriptions` 钉住描述必须说明的内容与不得出现的措辞（不得声称强制）。
 - [ ] **P1-6 handler 双会话单测**
   用 `server.NewInProcessSession("A", nil)` / `("B", nil)` + `WithContext` 构造两个会话的 ctx。用例：A 取得 → B 取得（wait=0）得 `LEASE_HELD` → B 续租、释放均得 `LEASE_NOT_OWNER` → A 释放 → B 取得成功；`status` 的 `owner_is_caller` 在 A、B 两会话下相反；带 `lease_id` 的调用在任意会话下都按 token 判定。
   DoD：全部通过。
