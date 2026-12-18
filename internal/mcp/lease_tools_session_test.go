@@ -23,7 +23,10 @@ import (
 // acquires in its session, A releases, B acquires — and the lease B receives
 // carries a fresh lease_id, not a reuse of A's (P1-6 scenario 4; the
 // contract test covers the surrounding flow but never compares the two
-// tokens).
+// tokens). It then pins that ownership moved with the lease (owner_is_caller
+// flips between the sessions) and that B's token releases it from A's
+// session — the release side of "the token is judged in any session"
+// (scenario 6).
 func TestInputLeaseHandoverIssuesNewToken(t *testing.T) {
 	s, _ := frozenTestServer(t)
 	ctxA, ctxB := leaseSessionCtx(s, "A"), leaseSessionCtx(s, "B")
@@ -48,6 +51,12 @@ func TestInputLeaseHandoverIssuesNewToken(t *testing.T) {
 	want := `{"held":true,"holder":"bob","purpose":"","acquired_at":"` + leaseClockT0 + `","expires_in_s":120,"owner_is_caller":`
 	expectText(t, "status by A", leaseCall(t, s, ctxA, "input_lease_status", nil), want+`false}`)
 	expectText(t, "status by B", leaseCall(t, s, ctxB, "input_lease_status", nil), want+`true}`)
+
+	// The token is a bearer credential (§3.2): A, who owns nothing since
+	// the handover, releases B's session-bound lease with B's token —
+	// the release-side counterpart of "renew by token".
+	expectText(t, "release with B's token from A", leaseCall(t, s, ctxA, "input_lease_release", map[string]any{"lease_id": secondID}), `{"released":true}`)
+	expectText(t, "status after the token release", leaseCall(t, s, ctxB, "input_lease_status", nil), leaseStatusFree)
 }
 
 // TestInputLeaseSessionlessLeaseRequiresToken covers P1-6 scenario 7: a
@@ -76,6 +85,7 @@ func TestInputLeaseSessionlessLeaseRequiresToken(t *testing.T) {
 	expectText(t, "renew by session A", leaseCall(t, s, ctxA, "input_lease_renew", nil), notOwner)
 	expectText(t, "release by session A", leaseCall(t, s, ctxA, "input_lease_release", nil), notOwner)
 	expectText(t, "renew without any session", leaseCall(t, s, nil, "input_lease_renew", nil), notOwner)
+	expectText(t, "release without any session", leaseCall(t, s, nil, "input_lease_release", nil), notOwner)
 	// None of the rejected calls disturbed the lease.
 	expectText(t, "status after the rejected calls", leaseCall(t, s, ctxA, "input_lease_status", nil), held)
 

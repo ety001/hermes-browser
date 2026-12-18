@@ -212,6 +212,11 @@ func TestInputLeaseToolContract(t *testing.T) {
 	wantHeld := `Error [LEASE_HELD]: holder=aws-sso-auth purpose=renew sso expires_in_s=300`
 	expectText(t, "blocked acquire", leaseCall(t, s, ctxB, "input_lease_acquire", map[string]any{"holder": "gemini-brainstorm"}), wantHeld)
 	expectText(t, "blocked acquire (wait_s=0)", leaseCall(t, s, ctxB, "input_lease_acquire", map[string]any{"holder": "gemini-brainstorm", "wait_s": float64(0)}), wantHeld)
+	// The holder name is registration information, never a credential
+	// (§3.2): another session asking under the holder's own name is a
+	// stranger and gets the same LEASE_HELD — the "same holder" shortcut
+	// of Acquire is decided by session, not by name.
+	expectText(t, "blocked acquire under the holder's own name", leaseCall(t, s, ctxB, "input_lease_acquire", map[string]any{"holder": "aws-sso-auth"}), wantHeld)
 
 	// --- LEASE_NOT_OWNER while someone else holds it: the reason names the
 	// holder. Renew and release behave the same.
@@ -221,9 +226,11 @@ func TestInputLeaseToolContract(t *testing.T) {
 	expectText(t, "renew without session", leaseCall(t, s, nil, "input_lease_renew", nil), wantNotOwnerHeld)
 	expectText(t, "release without session", leaseCall(t, s, nil, "input_lease_release", nil), wantNotOwnerHeld)
 	// A given lease_id is checked as a token and nothing else — even for
-	// the session that owns the lease.
+	// the session that owns the lease. Renew and release share that rule.
 	expectText(t, "renew with a wrong token, sent by the owner",
 		leaseCall(t, s, ctxA, "input_lease_renew", map[string]any{"lease_id": "not-the-token"}), wantNotOwnerHeld)
+	expectText(t, "release with a wrong token, sent by the owner",
+		leaseCall(t, s, ctxA, "input_lease_release", map[string]any{"lease_id": "not-the-token"}), wantNotOwnerHeld)
 	// None of that moved the lease.
 	expectText(t, "status after the rejected calls", status(ctxA), held+`true}`)
 
