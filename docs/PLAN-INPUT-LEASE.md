@@ -499,17 +499,19 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   `internal/config/config.go`：新增 `InputLeaseConfig{DefaultTTLSecs, MaxTTLSecs, MaxWaitSecs int; Mode string}` 挂到 `Config`；`DefaultConfig` 给 120 / 600 / 30 / `off`（`max_wait_s` 默认 30 是不变量 I7 的落点）；`applyEnvOverrides` 支持 `HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`；`Load` 校验 `Mode ∈ {off, advisory, strict}`，非法值返回错误。
   DoD：`config_test.go` 覆盖默认值、环境变量、非法 mode。
 - [x] **P1-2 `internal/lease` 状态机**
-  新增 `internal/lease/lease.go`：`Lease{ID, Holder, Purpose, OwnerSession, AcquiredAt, ExpiresAt}`；`Manager` 持有 `mu`、当前租约、可注入的 `now func() time.Time`。
-  方法：`Acquire(holder, purpose, session, ttl, wait)`、`Renew(leaseID, session, ttl)`、`Release(leaseID, session)`、`Status(callerSession)`。
+  新增 `internal/lease/lease.go`：`Lease{ID, Holder, Purpose, OwnerSession, AcquiredAt, ExpiresAt}`；`Manager` 持有 `mu`、当前租约、可注入的 `Options{DefaultTTL, MaxTTL, MaxWait, Now, NewTimer}`。**`Now` 与 `NewTimer` 必须描述同一个时钟**（`Manager` 用 `Now` 判定截止、用 `NewTimer` 睡眠）：假时钟要配假定时器，只冻结 `Now` 而用真实定时器会让等待永远不超时；测试用 `fakeClock`（`fakeclock_test.go`）两者一起注入。
+  方法：`Acquire(ctx, holder, purpose, session, ttl, wait)`、`Renew(ctx, leaseID, session, ttl)`、`Release(leaseID, session)`、`Status(callerSession)`。
   要点：
-  - 鉴权只有一个入口 `isOwner(leaseID, session)`：给了 `leaseID` 按 token 比对，否则按会话比对。
-  - TTL 钳制到 `[10, max]`，`wait` 钳制到 `[0, max_wait]`。
-  - **惰性清理，不起后台 sweeper**：每次访问时判断是否过期。等待方用广播 channel + 定时器，在 `min(wait 截止, 当前租约过期时刻)` 被唤醒后重试，这样租约提前过期不会让等待方白等。
+  - 鉴权只有一个入口 `isOwner(leaseID, session)`：给了 `leaseID` 按 token 常量时间比对（给了就以它为准），否则按会话比对。
+  - TTL 钳制到 `[10, max]`，`wait` 钳制到 `[0, max_wait]`；`Options` 的非正值（含零值 `Options`）回退到默认值，上界按 duration 精确比较（`MaxWait: 300ms` 不会被截成 0）。
+  - **惰性清理，不起后台 sweeper**：每次访问时判断是否过期。等待方用广播 channel + 定时器，在 `min(wait 截止, 当前租约过期时刻)` 被唤醒后重试，这样租约提前过期不会让等待方白等。等待不持锁；定时器在租约释放、超时、`ctx` 取消三条返回路径上都被 `Stop`。
   - 同一持有者重复 `Acquire` 幂等：按会话识别为同一持有者时视为续租，返回同一个 `Lease.ID`。
-  - 错误类型 `ErrHeld`（携带当前持有者信息）与 `ErrNotOwner`。
+  - 错误类型 `ErrHeld`（携带当前持有者信息，不含 `lease_id`）与 `ErrNotOwner`；返回给调用方的 `*Lease` 一律是副本；`ctx` 已取消时 `Acquire` 直接返回 `ctx.Err()`，不占用租约。
   DoD：`go vet` 通过；包不依赖 `internal/mcp` 与 `internal/ws`。
+  审计记录（2026-12-18）：修复三处——首次取得时返回的是内部指针而非副本、已取消的 `ctx` 仍会占用租约、亚秒级 `MaxWait` / `MaxTTL` 被截断为 0；新增 `Options.NewTimer` 解决可测试性缺口，并补上两条等待用例、并发压力测试与 18 项变异验证（全部被杀）。
 - [ ] **P1-3 租约单元测试**
-  新增 `internal/lease/lease_test.go`，用注入时钟覆盖：取得 / 续租推迟过期 / 过期后他人可取得 / 非持有者续租与释放被拒 / 持有者 release 唤醒等待方 / 租约提前过期时等待方在过期时刻即被唤醒 / `wait` 超时返回持有者信息 / 重复 acquire 幂等 / TTL 与 wait 钳制 / token 与会话两种鉴权。
+  **扩展** `internal/lease/lease_test.go`（不是从零新增：P1-2 及其审计已放入冒烟、等待超时 / 过期唤醒 / 释放唤醒 / `ctx` 取消、钳制与临界点、错误类型、鉴权路径、并发压力等用例，假时钟在 `fakeclock_test.go`）。逐项核对下面的清单，缺的补齐，已有的不必重写：
+  用注入时钟覆盖：取得 / 续租推迟过期 / 过期后他人可取得 / 非持有者续租与释放被拒 / 持有者 release 唤醒等待方 / 租约提前过期时等待方在过期时刻即被唤醒 / `wait` 超时返回持有者信息 / 重复 acquire 幂等 / TTL 与 wait 钳制 / token 与会话两种鉴权。
   DoD：全部通过；≥64 个 goroutine 并发 `Acquire` 时恰好一个成功（`-race`）。
 - [ ] **P1-4 注册 4 个 MCP 工具与 handler**
   `internal/mcp/tools.go`：定义 `input_lease_acquire`（`holder` 必填、`purpose`、`ttl_s`、`wait_s`）、`input_lease_renew`（`ttl_s`、`lease_id`）、`input_lease_release`（`lease_id`）、`input_lease_status`，并在 `registerTools` 注册；`Server` 增加 `leases *lease.Manager`，`NewServer` 用配置构造。
