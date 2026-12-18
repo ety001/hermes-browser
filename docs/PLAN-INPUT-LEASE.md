@@ -484,9 +484,10 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P0-6 文档同步**
   `docs/OPERATIONS.md` §5.1 加一行"B1 已落地"；`docs/DESIGN.md` §4.2 表格首行的风险描述改为"已加 mutex"。
   DoD：文档与代码一致。
-- [ ] **P0-7 合并、发布、部署**
+- [x] **P0-7 合并、发布、部署**
   PR 合并 → `make build` → 把二进制替换到 44.3 的 `/root/Apps/hermes-browser/hermes-browser`（先备份旧文件）→ `ssh crossdesk 'systemctl restart hermes-browser'`（系统级单元，不是 user 单元；详见 OPERATIONS.md §1）。重启会让扩展进入 1–30 秒的重连窗口，避开 Gemini 写序列和 AWS 续期窗口执行。
   DoD：44.3 上二进制的 sha256 与本地构建产物一致（OPERATIONS.md §2）；`/health` 返回 `extension_connected: true`；现有 Gemini 流程冒烟一次无差异。
+  执行记录（2026-12-18，编排者直接执行）：44.3 已部署 master `74f8851` 的构建，sha256 `0b9443bc…` 与本地一致；服务 active，扩展 2 秒重连；旧二进制备份为 `/root/Apps/hermes-browser/hermes-browser.bak-20261218`。冒烟做的是读路径（`list_tabs` → `lock_tab` Gemini → 后台 `get_content` → `unlock_tab`），无差异；完整的头脑风暴流程冒烟放在 P1-11 与 P1.5-4（它们本就要求）。
 
 ### 11.2 P1 租约核心
 
