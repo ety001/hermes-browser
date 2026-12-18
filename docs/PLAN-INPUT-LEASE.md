@@ -478,7 +478,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P0-4 会话身份助手**
   新增 `internal/mcp/session.go`：`func sessionID(ctx context.Context) string`，取 `server.ClientSessionFromContext(ctx)`，为 nil 时返回 `""`。
   DoD：带会话与不带会话两种 ctx 的单测（用 `server.NewInProcessSession` + `MCPServer().WithContext`）。
-- [ ] **P0-5 并发回归测试**
+- [x] **P0-5 并发回归测试**
   新增 `internal/mcp/concurrency_test.go`：≥32 个 goroutine 混跑 `lock_tab`、`unlock_tab`、`new_tab`（命中 `TAB_LOCKED` 拒绝路径）与 `navigate` 句柄读取。
   DoD：`make test-race` 无 data race 报告。
 - [ ] **P0-6 文档同步**
