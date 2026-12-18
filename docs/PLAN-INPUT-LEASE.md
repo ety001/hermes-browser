@@ -180,6 +180,8 @@ input_lease:
 
 环境变量：`HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`。
 
+加载语义（P1-1 已落地，`internal/config`）：文件里没写的字段——包括整个 `input_lease` 段不存在——保留上面的默认值，所以升级前的配置文件原样可用。环境变量在文件之后覆盖，非整数值按既有 `HB_*` 约定静默忽略（同 `HB_BROWSER_DEFAULT_TIMEOUT`）。最后校验：`mode` 必须是小写的 `off` / `advisory` / `strict`，三个数值必须为正；不合法则启动失败，错误信息指出字段与实际取值。
+
 ### 3.5 等待与优先级策略
 
 不做自动抢占。各驱动自行决定等待方式，遵守统一纪律：**交互式任务只在整个写序列期间持有租约，等待回复/轮询期间必须释放。**
@@ -484,13 +486,14 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P0-6 文档同步**
   `docs/OPERATIONS.md` §5.1 加一行"B1 已落地"；`docs/DESIGN.md` §4.2 表格首行的风险描述改为"已加 mutex"。
   DoD：文档与代码一致。
-- [ ] **P0-7 合并、发布、部署**
+- [x] **P0-7 合并、发布、部署**
   PR 合并 → `make build` → 把二进制替换到 44.3 的 `/root/Apps/hermes-browser/hermes-browser`（先备份旧文件）→ `ssh crossdesk 'systemctl restart hermes-browser'`（系统级单元，不是 user 单元；详见 OPERATIONS.md §1）。重启会让扩展进入 1–30 秒的重连窗口，避开 Gemini 写序列和 AWS 续期窗口执行。
   DoD：44.3 上二进制的 sha256 与本地构建产物一致（OPERATIONS.md §2）；`/health` 返回 `extension_connected: true`；现有 Gemini 流程冒烟一次无差异。
+  执行记录（2026-12-18，编排者直接执行）：44.3 已部署 master `74f8851` 的构建，sha256 `0b9443bc…` 与本地一致；服务 active，扩展 2 秒重连；旧二进制备份为 `/root/Apps/hermes-browser/hermes-browser.bak-20261218`。冒烟做的是读路径（`list_tabs` → `lock_tab` Gemini → 后台 `get_content` → `unlock_tab`），无差异；完整的头脑风暴流程冒烟放在 P1-11 与 P1.5-4（它们本就要求）。
 
 ### 11.2 P1 租约核心
 
-- [ ] **P1-1 配置段 `input_lease`**
+- [x] **P1-1 配置段 `input_lease`**
   `internal/config/config.go`：新增 `InputLeaseConfig{DefaultTTLSecs, MaxTTLSecs, MaxWaitSecs int; Mode string}` 挂到 `Config`；`DefaultConfig` 给 120 / 600 / 30 / `off`（`max_wait_s` 默认 30 是不变量 I7 的落点）；`applyEnvOverrides` 支持 `HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`；`Load` 校验 `Mode ∈ {off, advisory, strict}`，非法值返回错误。
   DoD：`config_test.go` 覆盖默认值、环境变量、非法 mode。
 - [ ] **P1-2 `internal/lease` 状态机**
