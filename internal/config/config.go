@@ -3,8 +3,10 @@ package config
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -120,21 +122,108 @@ func DefaultConfig() *Config {
 // 3. ./config.yaml
 // 4. ~/.hermes-browser/config.yaml
 // 5. Executable directory config.yaml (not implemented for simplicity)
+//
+// An explicitly requested config file (-c or HERMES_BROWSER_CONFIG) that
+// does not exist is an error, not a silent fall back to the defaults: a
+// typo in the path must fail loudly at startup (P1-7). The automatic
+// levels keep the old "absent means use the defaults" behavior.
 func Load() (*Config, error) {
+	var configFlag string
+	flag.StringVar(&configFlag, "c", "", "path to config file")
+	flag.Parse()
+
+	configPath, err := ResolveConfigPath(configFlag)
+	if err != nil {
+		return nil, err
+	}
+	return LoadFrom(configPath)
+}
+
+// ResolveConfigPath resolves which config file to load, without parsing
+// the command line. Priority (high to low):
+// 1. explicit (a caller-provided path, e.g. the -c flag value)
+// 2. Environment variable HERMES_BROWSER_CONFIG
+// 3. ./config.yaml
+// 4. ~/.hermes-browser/config.yaml
+//
+// The first two levels are explicit requests: when they name a path that
+// does not exist (or is not a regular file), ResolveConfigPath returns an
+// error instead of silently continuing without a config file. The last
+// two levels are conventional locations: when nothing is found there the
+// return value is the empty string, meaning "no config file, use the
+// defaults" — that is not an error.
+func ResolveConfigPath(explicit string) (string, error) {
+	// 1. Explicit path (the -c flag value or a caller-supplied path)
+	if explicit != "" {
+		if err := checkExplicitConfigFile(explicit); err != nil {
+			return "", err
+		}
+		return explicit, nil
+	}
+
+	// 2. Environment variable
+	envPath := os.Getenv("HERMES_BROWSER_CONFIG")
+	if envPath != "" {
+		if err := checkExplicitConfigFile(envPath); err != nil {
+			return "", err
+		}
+		return envPath, nil
+	}
+
+	// 3. Current directory
+	if _, err := os.Stat("config.yaml"); err == nil {
+		return "config.yaml", nil
+	}
+
+	// 4. ~/.hermes-browser/config.yaml
+	homeDir, err := os.UserHomeDir()
+	if err == nil {
+		path := filepath.Join(homeDir, ".hermes-browser", "config.yaml")
+		if _, err := os.Stat(path); err == nil {
+			return path, nil
+		}
+	}
+
+	return "", nil
+}
+
+// checkExplicitConfigFile verifies that an explicitly requested config
+// path exists and is a regular file. Anything else is an error: explicit
+// configuration must never be silently ignored (P1-7).
+func checkExplicitConfigFile(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("config file not found: %s", path)
+		}
+		return fmt.Errorf("checking config file %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("config path is not a regular file: %s", path)
+	}
+	return nil
+}
+
+// LoadFrom loads configuration from the file at path, without parsing the
+// command line. An empty path means "no config file": the defaults are
+// used and the environment overrides and validation still apply. Callers
+// that need command-line support use Load; callers with their own flag
+// handling (e.g. subcommands) resolve the path themselves with
+// ResolveConfigPath and hand it here.
+func LoadFrom(path string) (*Config, error) {
 	cfg := DefaultConfig()
 
-	configPath := findConfigPath()
-	if configPath != "" {
-		data, err := os.ReadFile(configPath)
+	if path != "" {
+		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil, fmt.Errorf("reading config file %s: %w", configPath, err)
+			return nil, fmt.Errorf("reading config file %s: %w", path, err)
 		}
 		// yaml.Unmarshal fills in only the keys present in the file: a
 		// config written before input_lease existed, or one that lists
 		// only some of its fields, keeps the DefaultConfig values and so
 		// still passes validateInputLease below.
 		if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("parsing config file %s: %w", configPath, err)
+			return nil, fmt.Errorf("parsing config file %s: %w", path, err)
 		}
 	}
 
@@ -155,45 +244,6 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
-}
-
-// findConfigPath searches for a config file with priority.
-func findConfigPath() string {
-	// 1. Check -c flag
-	var configFlag string
-	flag.StringVar(&configFlag, "c", "", "path to config file")
-	flag.Parse()
-
-	if configFlag != "" {
-		if _, err := os.Stat(configFlag); err == nil {
-			return configFlag
-		}
-		return ""
-	}
-
-	// 2. Environment variable
-	envPath := os.Getenv("HERMES_BROWSER_CONFIG")
-	if envPath != "" {
-		if _, err := os.Stat(envPath); err == nil {
-			return envPath
-		}
-	}
-
-	// 3. Current directory
-	if _, err := os.Stat("config.yaml"); err == nil {
-		return "config.yaml"
-	}
-
-	// 4. ~/.hermes-browser/config.yaml
-	homeDir, err := os.UserHomeDir()
-	if err == nil {
-		path := filepath.Join(homeDir, ".hermes-browser", "config.yaml")
-		if _, err := os.Stat(path); err == nil {
-			return path
-		}
-	}
-
-	return ""
 }
 
 // applyEnvOverrides overrides config fields from environment variables (HB_ prefix).

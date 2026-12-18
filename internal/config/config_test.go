@@ -483,3 +483,224 @@ func (c *Config) loadFile(path string) error {
 	}
 	return yaml.Unmarshal(data, c)
 }
+
+// --- P1-7: ResolveConfigPath / LoadFrom (no command-line parsing) ---
+//
+// Load() may still be called at most once per test process (its -c flag
+// registration plus flag.Parse), so every test below exercises the split
+// functions instead.
+
+func TestResolveConfigPathExplicit(t *testing.T) {
+	t.Run("existing file returns the path", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("token: \"x\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ResolveConfigPath(path)
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if got != path {
+			t.Errorf("expected %q, got %q", path, got)
+		}
+	})
+
+	t.Run("missing file is an error naming the path", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+		got, err := ResolveConfigPath(path)
+		if err == nil {
+			t.Fatalf("expected an error for missing explicit path %q, got path %q and nil error", path, got)
+		}
+		if !strings.Contains(err.Error(), path) {
+			t.Errorf("error should contain the path %q, got: %v", path, err)
+		}
+	})
+
+	t.Run("directory is an error naming the path", func(t *testing.T) {
+		dir := t.TempDir()
+		got, err := ResolveConfigPath(dir)
+		if err == nil {
+			t.Fatalf("expected an error for a directory path, got path %q and nil error", got)
+		}
+		if !strings.Contains(err.Error(), dir) {
+			t.Errorf("error should contain the path %q, got: %v", dir, err)
+		}
+	})
+}
+
+func TestResolveConfigPathEnv(t *testing.T) {
+	t.Run("existing file returns the path", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("token: \"x\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HERMES_BROWSER_CONFIG", path)
+		got, err := ResolveConfigPath("")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if got != path {
+			t.Errorf("expected %q, got %q", path, got)
+		}
+	})
+
+	t.Run("missing file is an error naming the path", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+		t.Setenv("HERMES_BROWSER_CONFIG", path)
+		got, err := ResolveConfigPath("")
+		if err == nil {
+			t.Fatalf("expected an error for missing env path %q, got path %q and nil error", path, got)
+		}
+		if !strings.Contains(err.Error(), path) {
+			t.Errorf("error should contain the path %q, got: %v", path, err)
+		}
+	})
+}
+
+func TestResolveConfigPathFallbackLevels(t *testing.T) {
+	// The explicit levels are empty in every subtest: neutralize the
+	// environment so an inherited HERMES_BROWSER_CONFIG cannot pre-empt
+	// the conventional locations, and keep each subtest in its own
+	// working directory / HOME via t.TempDir.
+	t.Setenv("HERMES_BROWSER_CONFIG", "")
+
+	t.Run("current directory", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("token: \"cwd\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		got, err := ResolveConfigPath("")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if got != "config.yaml" {
+			t.Errorf("expected \"config.yaml\", got %q", got)
+		}
+	})
+
+	t.Run("home directory", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".hermes-browser")
+		if err := os.MkdirAll(cfgDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		expected := filepath.Join(cfgDir, "config.yaml")
+		if err := os.WriteFile(expected, []byte("token: \"home\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Chdir(t.TempDir()) // no config.yaml here
+		got, err := ResolveConfigPath("")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if got != expected {
+			t.Errorf("expected %q, got %q", expected, got)
+		}
+	})
+
+	t.Run("nothing found returns empty string without error", func(t *testing.T) {
+		// Fresh working directory and HOME, neither holding a config.yaml.
+		t.Setenv("HOME", t.TempDir())
+		t.Chdir(t.TempDir())
+		got, err := ResolveConfigPath("")
+		if err != nil {
+			t.Fatalf("an absent conventional config file is not an error, got: %v", err)
+		}
+		if got != "" {
+			t.Errorf("expected an empty path, got %q", got)
+		}
+	})
+}
+
+func TestLoadFromEmptyPath(t *testing.T) {
+	t.Run("defaults with environment overrides and no file", func(t *testing.T) {
+		// A fixed token keeps resolveTokens from generating
+		// ~/.hermes-browser/.token; the cleared input_lease vars keep
+		// inherited HB_INPUT_LEASE_* out of the assertion.
+		t.Setenv("HB_TOKEN", "env-token")
+		t.Setenv("HB_BROWSER_DEFAULT_TIMEOUT", "5000")
+		clearInputLeaseEnv(t)
+
+		cfg, err := LoadFrom("")
+		if err != nil {
+			t.Fatalf("expected the defaults to load, got: %v", err)
+		}
+		if cfg.Token != "env-token" {
+			t.Errorf("expected the env token 'env-token', got '%s'", cfg.Token)
+		}
+		if cfg.Browser.DefaultTimeout != 5000 {
+			t.Errorf("expected the env timeout 5000, got %d", cfg.Browser.DefaultTimeout)
+		}
+		if want := defaultInputLease; cfg.InputLease != want {
+			t.Errorf("expected InputLease defaults %+v, got %+v", want, cfg.InputLease)
+		}
+		if cfg.WebSocket.ReadLimit != DefaultWSReadLimit {
+			t.Errorf("expected ReadLimit default %d, got %d", DefaultWSReadLimit, cfg.WebSocket.ReadLimit)
+		}
+	})
+
+	t.Run("invalid env mode still rejected", func(t *testing.T) {
+		t.Setenv("HB_TOKEN", "env-token")
+		clearInputLeaseEnv(t)
+		t.Setenv("HB_INPUT_LEASE_MODE", "bogus")
+
+		_, err := LoadFrom("")
+		if err == nil || !strings.Contains(err.Error(), "bogus") {
+			t.Errorf("expected validation to reject the env mode, got: %v", err)
+		}
+	})
+}
+
+func TestLoadFromFile(t *testing.T) {
+	t.Run("file values apply and missing keys keep defaults", func(t *testing.T) {
+		// Neutralize ambient overrides so the file values are what the
+		// assertions see ("" is treated as "not set").
+		t.Setenv("HB_TOKEN", "")
+		t.Setenv("HB_BROWSER_DEFAULT_TIMEOUT", "")
+		clearInputLeaseEnv(t)
+
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		content := []byte(`
+token: "file-token"
+input_lease:
+  mode: strict
+`)
+		if err := os.WriteFile(path, content, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := LoadFrom(path)
+		if err != nil {
+			t.Fatalf("expected the file to load, got: %v", err)
+		}
+		if cfg.Token != "file-token" {
+			t.Errorf("expected token 'file-token', got '%s'", cfg.Token)
+		}
+		if cfg.InputLease.Mode != "strict" {
+			t.Errorf("expected the file's mode 'strict', got '%s'", cfg.InputLease.Mode)
+		}
+		// Fields the file does not mention keep their defaults.
+		if want := leaseConfig(120, 600, 30, "strict"); cfg.InputLease != want {
+			t.Errorf("expected InputLease %+v, got %+v", want, cfg.InputLease)
+		}
+		if cfg.Browser.DefaultTimeout != 30000 {
+			t.Errorf("expected the default timeout 30000, got %d", cfg.Browser.DefaultTimeout)
+		}
+		if cfg.WebSocket.ReadLimit != DefaultWSReadLimit {
+			t.Errorf("expected ReadLimit default %d, got %d", DefaultWSReadLimit, cfg.WebSocket.ReadLimit)
+		}
+	})
+
+	t.Run("missing file is an error naming the path", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+		_, err := LoadFrom(path)
+		if err == nil {
+			t.Fatalf("expected an error loading missing file %q, got nil", path)
+		}
+		if !strings.Contains(err.Error(), path) {
+			t.Errorf("error should contain the path %q, got: %v", path, err)
+		}
+	})
+}
