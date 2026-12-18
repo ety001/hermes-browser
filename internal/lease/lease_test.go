@@ -108,6 +108,96 @@ func TestAcquireIdleSetsAllFields(t *testing.T) {
 	}
 }
 
+// TestRenewPushesExpiryKeepsIdentity pins Renew (R2) on the injected
+// clock. ExpiresAt moves to now + ttl — the caller's own ttl, the
+// default when it asks for none, under the same bounds as Acquire —
+// while the identity registered at acquisition (token, holder, purpose,
+// session, AcquiredAt) stays put; and a renewed lease really outlives
+// the expiry it was born with. Before this the only check of Renew's
+// effect on time was TestSmoke's relative "later than before" on the
+// real clock with the default ttl, so a Renew that ignored its ttl
+// argument passed the suite.
+func TestRenewPushesExpiryKeepsIdentity(t *testing.T) {
+	ctx := context.Background()
+	start := time.Unix(1_700_000_000, 0)
+
+	cases := []struct {
+		name    string
+		byToken bool
+		step    time.Duration // how far the clock moves before the renew
+		ttlSecs int
+		wantTTL time.Duration
+	}{
+		{"explicit ttl, by token", true, 4 * time.Second, 50, 50 * time.Second},
+		{"default ttl, by session", false, time.Second, 0, DefaultTTL},
+		{"ttl below MinTTL is raised, by token", true, time.Second, 1, MinTTL},
+		{"ttl above MaxTTL is cut, by session", false, time.Second, math.MaxInt, DefaultMaxTTL},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeClock(start)
+			m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+			a, err := m.Acquire(ctx, "alpha", "alpha run", "sess-a", 30, 0)
+			if err != nil {
+				t.Fatalf("acquire: %v", err)
+			}
+
+			clock.Advance(tc.step)
+			leaseID, session := "", "sess-a"
+			if tc.byToken {
+				leaseID, session = a.ID, ""
+			}
+			r, err := m.Renew(ctx, leaseID, session, tc.ttlSecs)
+			if err != nil {
+				t.Fatalf("renew: %v", err)
+			}
+			if r.ID != a.ID || r.Holder != a.Holder || r.Purpose != a.Purpose ||
+				r.OwnerSession != a.OwnerSession || !r.AcquiredAt.Equal(a.AcquiredAt) {
+				t.Fatalf("renewed lease = %+v; want the identity registered at acquisition (%+v)", r, a)
+			}
+			want := start.Add(tc.step).Add(tc.wantTTL)
+			if !r.ExpiresAt.Equal(want) {
+				t.Fatalf("renewed lease expires at %v, want %v (now %v + %v)", r.ExpiresAt, want, start.Add(tc.step), tc.wantTTL)
+			}
+			// The Manager's state moved with the returned copy.
+			if st := m.Status("sess-b"); !st.Held || st.Holder != "alpha" ||
+				!st.ExpiresAt.Equal(want) || !st.AcquiredAt.Equal(start) {
+				t.Fatalf("status after the renew = %+v; want acquired %v, expires %v", st, start, want)
+			}
+			clock.assertNoArmedTimers(t)
+		})
+	}
+
+	t.Run("the renewed lease outlives the expiry it was born with", func(t *testing.T) {
+		clock := newFakeClock(start)
+		m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+		if _, err := m.Acquire(ctx, "alpha", "alpha run", "sess-a", 30, 0); err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+
+		clock.Advance(29 * time.Second) // T+29s: one second before the original expiry.
+		r, err := m.Renew(ctx, "", "sess-a", 0)
+		if err != nil {
+			t.Fatalf("renew: %v", err)
+		}
+		if want := start.Add(149 * time.Second); !r.ExpiresAt.Equal(want) {
+			t.Fatalf("renewed lease expires at %v, want %v", r.ExpiresAt, want)
+		}
+
+		clock.Advance(time.Second) // T+30s: the instant the lease was born to die at.
+		if st := m.Status("sess-b"); !st.Held || st.Holder != "alpha" || st.ExpiresInSecs != 119 {
+			t.Fatalf("status at the original expiry after a renew = %+v, want still held with 119s left", st)
+		}
+		clock.Advance(118 * time.Second) // T+148s.
+		if st := m.Status("sess-a"); !st.Held || !st.OwnerIsCaller || st.ExpiresInSecs != 1 {
+			t.Fatalf("status 1s before the renewed expiry = %+v, want held by the caller with 1s left", st)
+		}
+		clock.Advance(time.Second) // T+149s: the renewed expiry.
+		assertLeaseGone(t, m)
+		clock.assertNoArmedTimers(t)
+	})
+}
+
 // acquireResult is what a background waiter hands back.
 type acquireResult struct {
 	lease *Lease
