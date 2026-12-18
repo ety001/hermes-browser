@@ -6,7 +6,7 @@
 
 ```bash
 # 构建（纯 Go 单二进制）
-cd ~/workspace/hermes-browser && make build && make test      # P0-1 之后改用 make test-race
+cd ~/workspace/hermes-browser && make build && make test-race
 
 # 服务侧（44.3 crossdesk）：替换二进制 + 重启
 # 44.3 上是**系统级** systemd 单元（/etc/systemd/system/hermes-browser.service），不是 user 单元；

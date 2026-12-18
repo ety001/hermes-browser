@@ -408,6 +408,7 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_brows
 ```bash
 make build      # compile Go binary
 make test       # run all tests (config, auth, ws, mcp)
+make test-race  # run all tests with the race detector enabled
 make verify     # start server + health check + MCP initialize + listTools
 make clean      # remove binary
 ```
@@ -415,7 +416,8 @@ make clean      # remove binary
 ### Project Structure
 
 ```
-├── .github/workflows/ci.yml
+├── .github/workflows/ci.yml      # release workflow: build + upload assets
+├── .github/workflows/test.yml    # lint (go vet) + race tests on every push / PR
 ├── cmd/server/main.go            # Entry point
 ├── internal/
 │   ├── config/config.go           # YAML + env + CLI config, token auto-gen

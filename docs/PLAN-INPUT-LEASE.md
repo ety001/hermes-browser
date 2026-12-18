@@ -466,7 +466,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 
 ### 11.1 P0 基线加固（`feat/lease-p0`）
 
-- [ ] **P0-1 新建 test workflow 与 `make test-race`**
+- [x] **P0-1 新建 test workflow 与 `make test-race`**
   现状：`.github/workflows/ci.yml` 的工作流名是 `release`，**只在 release 发布时触发**，而且只做构建、打包、上传，不跑任何测试。所以不能把测试加进这个文件——加了也只在发版时跑。新建 `.github/workflows/test.yml`（`on: push` 与 `pull_request`），内容为 `go vet ./...` + `go test -race ./...`，Go 版本沿用 release 工作流里钉死的 `1.27.3`（安全原因，见提交 956893a）。`Makefile` 增加 `test-race` 目标；现有 `lint`（`go vet`）不动。
   DoD：向任务分支（`todo/P0-1-test-workflow`）推送后 test workflow 运行并通过；本地 `make test-race` 通过。
 - [ ] **P0-2 `Server` 状态加锁**
