@@ -88,7 +88,7 @@ lock_tab 会同时写两处（tools.go:727-755）。语义要点：
 | `s.lockedTabID` / `s.lastTabID` | internal/mcp/server.go（普通 int 字段） | 多客户端同时读写存在数据竞争（Go race）；整个 mcp 包无 sync.Mutex |
 | `lockedTabID` | extension background.js | 浏览器级单值：多客户端语义 = **后锁者赢**，且一方持锁会劫持另一方全部操作（实测：agent A 锁 Gemini 后，agent B 不带 tab_id 的 execute_js 会被 pin 到 Gemini tab） |
 
-结论：**多客户端可以同时接入、只读操作可并行；但 lock 是互斥资源，必须短持有**。多任务共存约束见 docs/OPERATIONS.md §4。
+结论：**多客户端可以同时接入、只读操作可并行；但 lock 是互斥资源，必须短持有**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥的正式方案（input lease）见 docs/PLAN-INPUT-LEASE.md——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。
 
 ## 5. 错误码总表
 

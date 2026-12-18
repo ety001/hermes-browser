@@ -54,6 +54,8 @@ ssh crossdesk 'ls -la ~/Apps/hermes-browser/hermes-browser; systemctl --user sta
 
 ## 4. 多任务共存约束（44.3：Gemini 头脑风暴 × AWS auto auth）
 
+> 本节是过渡期约定（靠 agent 自觉 + pgrep 探测）。正式方案是前台输入租约，见 [docs/PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md)；P1.5 接入完成后本节改写为租约流程。
+
 44.3 上跑着两套自动化，共享同一个 Chrome、同一个扩展、同一个 MCP server、同一把全局 lock：
 
 | 任务 | 驱动方式 | 占用的独占资源 |
@@ -96,13 +98,15 @@ ssh crossdesk 'pgrep -f sso-443-authorize' && echo "AWS auth running, wait" || e
 | B1 | mcp 包 `s.lockedTabID`/`s.lastTabID` 加 mutex（现为无锁 int） | 多客户端并发数据竞争 | 代码审读 2026-12-18 |
 | B2 | lock 语义 per-session 化（按 MCP session ID 隔离，而非进程级单值） | 两个 agent 无法各自持锁，互相劫持 | 代码审读 + 44.3 实测 |
 | B3 | 工具暴露可选 `tab_id` 参数（内容类工具） | 免 lock 即可定向后台 tab（audit T5，当年提出未采纳） | audit |
-| B4 | lastTabID 兜底语义澄清或移除 | 跨客户端污染：A 的 new_tab 会被 B 的无参操作命中 | 代码审读 |
+| B4 | lastTabID 兜底语义澄清或移除 | 跨客户端污染：A 的 new_tab 会被 B 的无参操作命中 | 代码审读（PLAN P2 随 B2 关闭：改为按会话） |
 | B5 | networkidle 真实现（PerformanceObserver）或文档明示简化版 | SPA 兼容性 | audit C2 |
 | B6 | cleanText 保留 pre/code 原始缩进 | 代码块可读性 | audit E5 |
 | B7 | wait_for 轮询改 setTimeout 退避（现为 rAF） | CPU 占用 | audit E6 |
 | B8 | WS token 移出 query param（首条消息认证） | token 可能进日志 | audit A1 |
 | B9 | token 文件与配置文件路径关系澄清 | 困惑 | audit C1 |
 | B10 | get_content 截断返回 total_length | LLM 判断信息完整性 | audit T2 |
+| B11 | 前台输入租约：`input_lease_acquire/renew/release/status` 工具 + `hermes-browser lease` CLI | 多 agent 共享前台时写序列互斥；TTL 自愈；持有者可查 | [PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) P1 |
+| B12 | 租约强制模式（advisory → strict）与 per-session lock 落地 | 未遵守的经 server 工具不再抢前台 | [PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) P2 |
 
 ### 5.3 维护纪律
 

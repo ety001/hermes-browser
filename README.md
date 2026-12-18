@@ -9,6 +9,7 @@ MCP bridge for Hermes Agent to control a real Chrome browser through a Chrome Ex
 | [docs/PRODUCT.md](docs/PRODUCT.md) | Product scope, full tool inventory (19), security model, config reference |
 | [docs/DESIGN.md](docs/DESIGN.md) | As-built architecture: tab targeting & lock semantics, background-tab behavior, concurrency model, error codes, ADRs — read before changing `extension/` or `internal/` |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Deploy/upgrade, troubleshooting, multi-agent coexistence (AWS auto auth), known issues & backlog |
+| [docs/PLAN-INPUT-LEASE.md](docs/PLAN-INPUT-LEASE.md) | Development plan: front-end input lease (TTL, holder registry, blocking wait) for multi-agent coexistence — phases P0–P3, invariants, acceptance criteria |
 
 
 ## Architecture
