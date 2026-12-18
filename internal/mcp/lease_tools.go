@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,7 +72,10 @@ var inputLeaseReleaseTool = mcplib.NewTool("input_lease_release",
 )
 
 var inputLeaseStatusTool = mcplib.NewTool("input_lease_status",
-	mcplib.WithDescription("Report who currently holds the foreground-input lease: held flag, holder, purpose, acquired_at (RFC3339, empty when free), expires_in_s and owner_is_caller (true only when the calling MCP session owns the lease — a lease held by token from another session shows false). Never blocks. Use it to decide whether to wait for input_lease_acquire or coordinate with the holder. Read tools never need the lease, so a held lease does not affect read-only work."),
+	mcplib.WithDescription("Report who currently holds the foreground-input lease: held flag, holder, purpose, acquired_at (RFC3339, empty when free), expires_in_s and owner_is_caller (true only when the call owns the lease — by MCP session identity by default; with lease_id, when that lease_id is the current lease's token: a presented token is authoritative, the same single rule input_lease_renew and input_lease_release authorize by). Never blocks and has no side effects. Use it to decide whether to wait for input_lease_acquire or coordinate with the holder; pass the lease_id returned by input_lease_acquire to check a token before registering it locally. Read tools never need the lease, so a held lease does not affect read-only work."),
+	mcplib.WithString("lease_id",
+		mcplib.Description("Token from input_lease_acquire. When given, owner_is_caller is decided by the token alone (session identity is ignored), so a fresh session can verify a lease it holds by token"),
+	),
 )
 
 // Result shapes: field names AND order follow §3.3 exactly; Go marshals
@@ -132,6 +136,7 @@ func (s *Server) handleInputLeaseAcquire(ctx context.Context, req mcplib.CallToo
 	if err != nil {
 		return leaseToolResultError(err), nil
 	}
+	s.recordLeaseToken(l.ID)
 	return mcplib.NewToolResultText(leaseToolJSON(leaseAcquireResult{
 		LeaseID:    l.ID,
 		Holder:     l.Holder,
@@ -155,6 +160,7 @@ func (s *Server) handleInputLeaseRenew(ctx context.Context, req mcplib.CallToolR
 	if err != nil {
 		return leaseToolResultError(err), nil
 	}
+	s.recordLeaseToken(l.ID)
 	return mcplib.NewToolResultText(leaseToolJSON(leaseRenewResult{
 		ExpiresInS: s.leaseSecsUntil(l.ExpiresAt),
 	})), nil
@@ -169,11 +175,33 @@ func (s *Server) handleInputLeaseRelease(ctx context.Context, req mcplib.CallToo
 	if err := s.leases.Release(leaseID, sessionID(ctx)); err != nil {
 		return leaseToolResultError(err), nil
 	}
+	s.recordLeaseToken("")
 	return mcplib.NewToolResultText(leaseToolJSON(leaseReleaseResult{Released: true})), nil
 }
 
 func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	leaseID, err := leaseArgString(req.GetArguments(), "lease_id")
+	if err != nil {
+		return leaseToolErr(err)
+	}
+
 	st := s.leases.Status(sessionID(ctx))
+
+	// owner_is_caller follows the Manager's single authorization gate
+	// (isOwner, internal/lease): a presented lease_id is a bearer token
+	// and is authoritative — with one given, the session identity is
+	// ignored entirely and the answer is "is this the current lease's
+	// token"; without one, the session identity decides. Status() itself
+	// only compares sessions (it deliberately does not carry the token),
+	// so the token branch checks against the ID this Server last saw a
+	// handler successfully install (recordLeaseToken), gated on Held so
+	// an expired or released lease answers false even though the shadow
+	// may not have been cleared by a handler yet (lazy expiry produces no
+	// handler call).
+	ownerIsCaller := st.OwnerIsCaller
+	if leaseID != "" {
+		ownerIsCaller = st.Held && s.leaseTokenMatches(leaseID)
+	}
 
 	// A free lease comes back as the zero Status (lease.Manager.Status),
 	// so its zero AcquiredAt renders as "".
@@ -187,8 +215,48 @@ func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallTool
 		Purpose:       st.Purpose,
 		AcquiredAt:    acquiredAt,
 		ExpiresInS:    st.ExpiresInSecs,
-		OwnerIsCaller: st.OwnerIsCaller,
+		OwnerIsCaller: ownerIsCaller,
 	})), nil
+}
+
+// Lease-token tracking (for input_lease_status's lease_id parameter) -------
+//
+// The Manager deliberately never exposes the current lease's token through
+// its read API: Status is readable by any caller, and the lease ID is a
+// bearer credential. input_lease_status's lease_id parameter (P1-8) still
+// needs the "is this the current lease" answer for adopt, and
+// internal/lease is finalized and must not grow a query method — so the
+// Server tracks it at the only place lease mutations happen: its own tool
+// handlers. Every successful Acquire/Renew installs the resulting ID, every
+// successful Release clears it.
+//
+// Invariant: all lease state changes flow through these handlers (the
+// Manager is reachable only via Server.leases, referenced nowhere else).
+// The recorded value can trail the Manager by the microseconds between a
+// handler's Manager call returning and its recording call; a status read in
+// that window can see the previous lease's token. The Held gate keeps a
+// released/expired lease from ever answering true for long, and status is a
+// read-only convenience check, so the window is acceptable — a caller that
+// acts on the answer (renew/release) is still authenticated by the Manager
+// itself.
+
+// recordLeaseToken remembers the lease ID a successful mutation installed
+// (or clears the record on release).
+func (s *Server) recordLeaseToken(id string) {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	s.leaseTokenID = id
+}
+
+// leaseTokenMatches reports whether id is the token of the lease the
+// handlers currently see. Constant-time compare, mirroring the Manager's
+// isOwner: status is read-only, but the answer still must not become a
+// timing oracle for the bearer token.
+func (s *Server) leaseTokenMatches(id string) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	return s.leaseTokenID != "" &&
+		subtle.ConstantTimeCompare([]byte(id), []byte(s.leaseTokenID)) == 1
 }
 
 // Argument helpers ------------------------------------------------------------
