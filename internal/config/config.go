@@ -51,11 +51,11 @@ const DefaultWSReadLimit = 64 << 20
 
 // BrowserConfig holds default browser operation settings.
 type BrowserConfig struct {
-	DefaultTimeout     int    `yaml:"default_timeout"`
-	DefaultWaitUntil   string `yaml:"default_wait_until"`
-	ScreenshotFormat   string `yaml:"screenshot_format"`
-	ScreenshotQuality  int    `yaml:"screenshot_quality"`
-	MaxContentLength   int    `yaml:"max_content_length"`
+	DefaultTimeout    int    `yaml:"default_timeout"`
+	DefaultWaitUntil  string `yaml:"default_wait_until"`
+	ScreenshotFormat  string `yaml:"screenshot_format"`
+	ScreenshotQuality int    `yaml:"screenshot_quality"`
+	MaxContentLength  int    `yaml:"max_content_length"`
 }
 
 // LoggingConfig holds logging settings.
@@ -129,17 +129,18 @@ func Load() (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("reading config file %s: %w", configPath, err)
 		}
+		// yaml.Unmarshal fills in only the keys present in the file: a
+		// config written before input_lease existed, or one that lists
+		// only some of its fields, keeps the DefaultConfig values and so
+		// still passes validateInputLease below.
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parsing config file %s: %w", configPath, err)
 		}
 	}
 
-	// Apply environment variable overrides
-	cfg.applyEnvOverrides()
-
-	// Validate input_lease after the env overrides so that invalid
-	// environment-provided values are rejected too.
-	if err := cfg.validateInputLease(); err != nil {
+	// Environment overrides first, then validation of the final values
+	// (applyEnvOverridesAndValidate keeps that order in one place).
+	if err := cfg.applyEnvOverridesAndValidate(); err != nil {
 		return nil, err
 	}
 
@@ -243,9 +244,18 @@ func (c *Config) applyEnvOverrides() {
 	}
 }
 
-// validateInputLease checks the input_lease settings. Load calls it after
-// the environment overrides so that invalid env-provided values are
-// rejected as well.
+// applyEnvOverridesAndValidate applies the HB_* environment overrides and
+// then validates the result. The order matters: validation must see the
+// values the process will actually run with, so an invalid value supplied
+// through the environment is rejected exactly like one from the file.
+func (c *Config) applyEnvOverridesAndValidate() error {
+	c.applyEnvOverrides()
+	return c.validateInputLease()
+}
+
+// validateInputLease checks the input_lease settings. It runs after the
+// environment overrides (see applyEnvOverridesAndValidate) so that invalid
+// env-provided values are rejected as well.
 func (c *Config) validateInputLease() error {
 	l := &c.InputLease
 	switch l.Mode {
