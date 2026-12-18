@@ -1,9 +1,36 @@
 // Package lease implements the foreground input-lease state machine
-// (docs/PLAN-INPUT-LEASE.md §3.1). At most one lease is valid at any
-// moment (R1); it lives in memory only, so a server restart releases
-// it (R6). The package is deliberately standalone: it is constructed
-// from plain numeric options instead of internal/config, and it must
-// not depend on internal/mcp or internal/ws so that the MCP handler
+// (docs/PLAN-INPUT-LEASE.md §3.1).
+//
+// A Manager holds at most one valid lease at any moment (R1):
+//
+//	FREE ──acquire──► HELD ──renew / re-acquire──► HELD (expires_at = now+TTL)
+//	 ▲                  │
+//	 └─────release──────┘
+//	                    └── now >= expires_at ──► FREE (lazy, R3)
+//
+// Expiry is lazy: no goroutine sweeps. Every entry point first drops a
+// lease whose ExpiresAt has passed, so a lease dies at ExpiresAt
+// without the holder's cooperation and the first access after that
+// moment — from anyone — performs the cleanup. The state lives in
+// memory only, so a server restart releases it (R6); the old holder
+// learns of it through a failing Renew (I5).
+//
+// Authorization has a single gate (R4, §3.2): a caller presents either
+// the lease ID — a bearer token handed out by Acquire and compared in
+// constant time — or its session identity. An empty session never
+// matches anything. Status is readable by anyone (R5) and never
+// carries the token.
+//
+// Acquire blocks only when asked to (waitSecs > 0) and never while
+// holding the mutex: a waiter parks on the broadcast channel that
+// every mutation closes, plus a timer at min(wait deadline, current
+// lease expiry), and re-checks the state under the lock after each
+// wake. When several waiters wake together exactly one of them takes
+// the lease; the rest go back to sleep.
+//
+// The package is deliberately standalone: it is constructed from
+// plain numeric options instead of internal/config, and it must not
+// depend on internal/mcp or internal/ws so that the MCP handler
 // (P1-4) and the CLI (P1-8) can layer on top of it independently.
 package lease
 
@@ -85,26 +112,61 @@ func (e *HeldError) Unwrap() error { return ErrHeld }
 // by someone else, or vanished with a server restart (I5, R6).
 var ErrNotOwner = errors.New("lease not owned by caller")
 
-// Options configures a Manager. Now is injectable so tests can drive
-// TTL and wait decisions deterministically; nil means time.Now.
+// Timer is the part of *time.Timer the Manager uses: a channel that
+// receives one value when the timer fires, and Stop. Options.NewTimer
+// lets a test swap in a deterministic implementation beside a fake
+// Options.Now; production code never has to implement it, because the
+// default wraps time.NewTimer.
+type Timer interface {
+	C() <-chan time.Time
+	Stop() bool
+}
+
+// realTimer adapts *time.Timer to Timer; the field C is not a method,
+// so the standard type does not satisfy the interface by itself.
+type realTimer struct{ t *time.Timer }
+
+func (r realTimer) C() <-chan time.Time { return r.t.C }
+func (r realTimer) Stop() bool          { return r.t.Stop() }
+
+func newRealTimer(d time.Duration) Timer { return realTimer{t: time.NewTimer(d)} }
+
+// Options configures a Manager. The zero value is usable: every
+// non-positive duration falls back to its package default, Now to
+// time.Now and NewTimer to time.NewTimer.
+//
+// Now and NewTimer must describe the same clock. The Manager judges
+// every TTL and wait deadline on Now and sleeps with NewTimer, so a
+// test that freezes Now must also inject a NewTimer whose timers fire
+// only once that fake clock advances. A frozen Now next to the real
+// timer re-arms the same sleep forever: the wait never times out and
+// an expiry never arrives.
 type Options struct {
 	DefaultTTL time.Duration
 	MaxTTL     time.Duration
 	MaxWait    time.Duration
 	Now        func() time.Time
+	// NewTimer creates the timer a waiting Acquire sleeps on. The
+	// Manager stops every timer it creates before returning, however
+	// the wait ends (lease freed, timer fired or ctx canceled).
+	NewTimer func(d time.Duration) Timer
 }
 
 // Manager keeps the single current lease (R1). There is no background
 // sweeper (R3): expiry is enforced lazily at every access, and waiters
 // rely on the changed broadcast channel plus their own timers instead
-// of any goroutine owned by the Manager.
+// of any goroutine owned by the Manager. A Manager must be built with
+// NewManager; the zero value is not usable.
 type Manager struct {
 	mu    sync.Mutex
 	lease *Lease
 	// changed is closed and replaced on every lease mutation, waking
-	// all current waiters; they re-check under mu afterwards.
+	// all current waiters; they re-check under mu afterwards. Closing
+	// is sticky, so a waiter that snapshotted the channel under mu
+	// before the mutation still observes it.
 	changed    chan struct{}
 	now        func() time.Time
+	newTimer   func(d time.Duration) Timer
 	defaultTTL time.Duration
 	maxTTL     time.Duration
 	maxWait    time.Duration
@@ -126,9 +188,13 @@ func NewManager(opts Options) *Manager {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.NewTimer == nil {
+		opts.NewTimer = newRealTimer
+	}
 	return &Manager{
 		changed:    make(chan struct{}),
 		now:        opts.Now,
+		newTimer:   opts.NewTimer,
 		defaultTTL: opts.DefaultTTL,
 		maxTTL:     opts.MaxTTL,
 		maxWait:    opts.MaxWait,
@@ -209,10 +275,10 @@ func (m *Manager) Acquire(ctx context.Context, holder, purpose, session string, 
 			// here; re-check under the lock.
 			continue
 		}
-		timer := time.NewTimer(timerDur)
+		timer := m.newTimer(timerDur)
 		select {
 		case <-ch: // lease mutated (released, renewed or re-acquired)
-		case <-timer.C:
+		case <-timer.C():
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, ctx.Err()
