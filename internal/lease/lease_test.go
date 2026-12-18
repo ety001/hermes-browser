@@ -2,6 +2,7 @@ package lease
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -59,6 +60,51 @@ func TestSmoke(t *testing.T) {
 	st = m.Status("sess-1")
 	if st.Held {
 		t.Fatalf("lease still held after release: %+v", st)
+	}
+}
+
+// TestAcquireIdleSetsAllFields pins the lease a free Manager grants on
+// the direct path (wait == 0): every field comes from the call and the
+// clock, the token is the documented 128-bit hex value, and a second
+// grant after a release never reuses the first token.
+func TestAcquireIdleSetsAllFields(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	clock := newFakeClock(start)
+	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+	ctx := context.Background()
+
+	l, err := m.Acquire(ctx, "alpha", "alpha run", "sess-a", 0, 0)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if len(l.ID) != 32 {
+		t.Fatalf("lease id %q is %d chars, want 32 (128-bit hex token)", l.ID, len(l.ID))
+	}
+	if _, err := hex.DecodeString(l.ID); err != nil {
+		t.Fatalf("lease id %q is not hex: %v", l.ID, err)
+	}
+	if l.Holder != "alpha" || l.Purpose != "alpha run" || l.OwnerSession != "sess-a" {
+		t.Fatalf("lease registration info = %+v, want holder/purpose/session from the call", l)
+	}
+	if !l.AcquiredAt.Equal(start) {
+		t.Fatalf("acquired at %v, want %v (the frozen clock)", l.AcquiredAt, start)
+	}
+	if want := start.Add(DefaultTTL); !l.ExpiresAt.Equal(want) {
+		t.Fatalf("expires at %v, want %v (default ttl)", l.ExpiresAt, want)
+	}
+	if err := m.Release(l.ID, ""); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	second, err := m.Acquire(ctx, "beta", "beta run", "sess-b", 0, 0)
+	if err != nil {
+		t.Fatalf("second acquire: %v", err)
+	}
+	if second.ID == l.ID {
+		t.Fatal("two grants reused one lease id")
+	}
+	if !second.AcquiredAt.Equal(start) || second.ExpiresAt != start.Add(DefaultTTL) {
+		t.Fatalf("second lease = %+v, want the same frozen-clock window", second)
 	}
 }
 
@@ -212,6 +258,72 @@ func TestAcquireWaitWakesOnLeaseExpiry(t *testing.T) {
 	}
 	if st := m.Status("sess-b"); !st.Held || !st.OwnerIsCaller || st.Holder != "beta" {
 		t.Fatalf("status for the new holder = %+v", st)
+	}
+	clock.assertNoArmedTimers(t)
+}
+
+// TestExpiredLeaseTakenByNextCaller pins the lazy-expiry contract (R3)
+// on the direct paths, with no waiter involved: one nanosecond before
+// ExpiresAt the lease is fully alive, and at the instant itself the
+// very next access — from anyone — performs the cleanup, refuses the
+// expired holder and lets the next caller take over with fresh
+// registration info. The Manager never armed a timer for any of this:
+// there is no sweeper behind the lazy judgment.
+func TestExpiredLeaseTakenByNextCaller(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	clock := newFakeClock(start)
+	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+	ctx := context.Background()
+
+	// Nothing has ever been held: owner-only calls are refused.
+	if _, err := m.Renew(ctx, "", "anyone", 0); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("renew with nothing ever held = %v, want ErrNotOwner", err)
+	}
+	if err := m.Release("", "anyone"); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("release with nothing ever held = %v, want ErrNotOwner", err)
+	}
+
+	a, err := m.Acquire(ctx, "alpha", "alpha run", "sess-a", 10, 0) // MinTTL: dies at T+10s.
+	if err != nil {
+		t.Fatalf("alpha acquire: %v", err)
+	}
+
+	// One nanosecond before expiry everything is still normal, and a
+	// stranger's renew is refused without disturbing the lease.
+	clock.Advance(10*time.Second - time.Nanosecond)
+	if st := m.Status("sess-b"); !st.Held || st.Holder != "alpha" {
+		t.Fatalf("status 1ns before expiry = %+v, want still held by alpha", st)
+	}
+	if _, err := m.Renew(ctx, "", "sess-b", 0); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("stranger renew 1ns before expiry = %v, want ErrNotOwner", err)
+	}
+
+	// At the expiry instant the next access does the cleanup.
+	clock.Advance(time.Nanosecond)
+	if st := m.Status(""); st != (Status{}) {
+		t.Fatalf("status at the expiry instant = %+v, want the zero Status", st)
+	}
+	if _, err := m.Renew(ctx, a.ID, "", 0); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("renew by the expired holder = %v, want ErrNotOwner", err)
+	}
+	if err := m.Release(a.ID, ""); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("release by the expired holder = %v, want ErrNotOwner", err)
+	}
+
+	// The next caller takes over at once, with fresh registration info
+	// stamped at the expiry instant itself.
+	b, err := m.Acquire(ctx, "beta", "beta run", "sess-b", 0, 0)
+	if err != nil {
+		t.Fatalf("beta acquire after expiry: %v", err)
+	}
+	if b.ID == "" || b.ID == a.ID || b.Holder != "beta" || b.Purpose != "beta run" || b.OwnerSession != "sess-b" {
+		t.Fatalf("takeover lease = %+v, want fresh registration for beta", b)
+	}
+	if !b.AcquiredAt.Equal(start.Add(10 * time.Second)) {
+		t.Fatalf("takeover acquired at %v, want %v (the expiry instant)", b.AcquiredAt, start.Add(10*time.Second))
+	}
+	if st := m.Status("sess-b"); !st.OwnerIsCaller || st.Holder != "beta" {
+		t.Fatalf("status after the takeover = %+v", st)
 	}
 	clock.assertNoArmedTimers(t)
 }
