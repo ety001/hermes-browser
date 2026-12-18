@@ -416,7 +416,8 @@ make clean      # remove binary
 ### Project Structure
 
 ```
-├── .github/workflows/ci.yml
+├── .github/workflows/ci.yml      # release workflow: build + upload assets
+├── .github/workflows/test.yml    # lint (go vet) + race tests on every push / PR
 ├── cmd/server/main.go            # Entry point
 ├── internal/
 │   ├── config/config.go           # YAML + env + CLI config, token auto-gen
