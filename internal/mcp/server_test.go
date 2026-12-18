@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/ety001/hermes-browser/internal/config"
@@ -115,6 +117,8 @@ func TestToolRequiredParams(t *testing.T) {
 		{"hover", []string{"selector"}},
 		{"select_option", []string{"selector", "value"}},
 		{"input_lease_acquire", []string{"holder"}},
+		{"input_lease_renew", nil},
+		{"input_lease_release", nil},
 		{"input_lease_status", nil},
 	}
 
@@ -138,6 +142,12 @@ func TestToolRequiredParams(t *testing.T) {
 
 			if len(tc.requiredParams) > 0 && len(schema.Required) == 0 {
 				t.Errorf("has required params but Required array is empty")
+			}
+			// The Required array must be exactly the listed set: an
+			// optional argument marked required (or a required one left
+			// out) is a schema that lies to the model.
+			if got, want := sortedStrings(schema.Required), sortedStrings(tc.requiredParams); !equalStrings(got, want) {
+				t.Errorf("Required = %v, want exactly %v", got, want)
 			}
 		})
 	}
@@ -171,12 +181,38 @@ func TestToolOptionalParams(t *testing.T) {
 			}
 			schema := st.Tool.InputSchema
 			for _, param := range tc.optionalParams {
-				if _, ok := schema.Properties[param]; !ok {
+				prop, ok := schema.Properties[param]
+				if !ok {
 					t.Errorf("missing optional parameter '%s'", param)
+					continue
+				}
+				for _, req := range schema.Required {
+					if req == param {
+						t.Errorf("parameter '%s' is listed as optional but is marked required", param)
+					}
+				}
+				propSchema, ok := prop.(map[string]any)
+				if !ok {
+					t.Errorf("optional parameter '%s' schema is %T, want an object", param, prop)
+					continue
+				}
+				if _, ok := propSchema["type"].(string); !ok {
+					t.Errorf("optional parameter '%s' has no type in its schema", param)
 				}
 			}
 		})
 	}
+}
+
+// sortedStrings returns a sorted copy; nil and empty are the same set.
+func sortedStrings(in []string) []string {
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return out
+}
+
+func equalStrings(a, b []string) bool {
+	return slices.Equal(a, b)
 }
 
 // serverLocalTools are MCP tools that are pure server-side state and have
@@ -188,6 +224,24 @@ var serverLocalTools = map[string]bool{
 	"input_lease_renew":   true,
 	"input_lease_release": true,
 	"input_lease_status":  true,
+}
+
+// TestServerLocalToolsAreTheLeaseTools keeps the exclusion set in
+// TestToolNamesMatchWSMethods honest: exactly the four input_lease tools,
+// each of them registered. An extra entry there would let a future tool
+// silently skip the WS-method check.
+func TestServerLocalToolsAreTheLeaseTools(t *testing.T) {
+	want := []string{"input_lease_acquire", "input_lease_release", "input_lease_renew", "input_lease_status"}
+	if got := slices.Sorted(maps.Keys(serverLocalTools)); !equalStrings(got, want) {
+		t.Errorf("serverLocalTools = %v, want exactly %v", got, want)
+	}
+	s := newTestServer()
+	registered := s.MCPServer().ListTools()
+	for name := range serverLocalTools {
+		if _, ok := registered[name]; !ok {
+			t.Errorf("serverLocalTools lists %q, which is not a registered tool", name)
+		}
+	}
 }
 
 func TestToolNamesMatchWSMethods(t *testing.T) {

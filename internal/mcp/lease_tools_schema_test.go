@@ -4,11 +4,76 @@ package mcp
 // input_lease tools (docs/PLAN-INPUT-LEASE.md §3.3).
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
 
 var inputLeaseToolNames = []string{"input_lease_acquire", "input_lease_release", "input_lease_renew", "input_lease_status"}
+
+// TestInputLeaseToolSchema pins the advertised input schema of each
+// input_lease tool to §3.3 — parameter names, JSON types, and which
+// parameters are required — and that the registered tool carries its
+// handler.
+func TestInputLeaseToolSchema(t *testing.T) {
+	cases := map[string]struct {
+		props    map[string]string // parameter -> JSON type
+		required []string
+	}{
+		"input_lease_acquire": {
+			map[string]string{"holder": "string", "purpose": "string", "ttl_s": "number", "wait_s": "number"},
+			[]string{"holder"},
+		},
+		"input_lease_renew": {
+			map[string]string{"ttl_s": "number", "lease_id": "string"},
+			nil,
+		},
+		"input_lease_release": {
+			map[string]string{"lease_id": "string"},
+			nil,
+		},
+		"input_lease_status": {
+			map[string]string{},
+			nil,
+		},
+	}
+
+	tools := newTestServer().MCPServer().ListTools()
+	for _, name := range inputLeaseToolNames {
+		tc := cases[name]
+		t.Run(name, func(t *testing.T) {
+			st, ok := tools[name]
+			if !ok {
+				t.Fatalf("tool %q is not registered", name)
+			}
+			if st.Handler == nil {
+				t.Errorf("tool %q has no handler", name)
+			}
+			schema := st.Tool.InputSchema
+			if schema.Type != "object" {
+				t.Errorf("schema type = %q, want object", schema.Type)
+			}
+			got := map[string]string{}
+			for param, prop := range schema.Properties {
+				propSchema, ok := prop.(map[string]any)
+				if !ok {
+					t.Fatalf("parameter %q schema is %T, want an object", param, prop)
+				}
+				typ, _ := propSchema["type"].(string)
+				if _, seen := propSchema["description"]; !seen {
+					t.Errorf("parameter %q has no description", param)
+				}
+				got[param] = typ
+			}
+			if !reflect.DeepEqual(got, tc.props) {
+				t.Errorf("parameters (name:type) = %v, want exactly %v", got, tc.props)
+			}
+			if got, want := sortedStrings(schema.Required), sortedStrings(tc.required); !equalStrings(got, want) {
+				t.Errorf("Required = %v, want exactly %v", got, want)
+			}
+		})
+	}
+}
 
 // TestInputLeaseToolDescriptions keeps the text the model reads honest.
 // input_lease_acquire must say what the lease covers (the §2.3
