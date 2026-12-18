@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -128,6 +129,137 @@ func TestIsStdinPipe(t *testing.T) {
 	// In test environment, stdin is typically a pipe or not connected
 	// Just verify the function doesn't panic
 	_ = IsStdinPipe()
+}
+
+func TestDefaultConfigInputLease(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.InputLease.DefaultTTLSecs != 120 {
+		t.Errorf("expected InputLease DefaultTTLSecs 120, got %d", cfg.InputLease.DefaultTTLSecs)
+	}
+	if cfg.InputLease.MaxTTLSecs != 600 {
+		t.Errorf("expected InputLease MaxTTLSecs 600, got %d", cfg.InputLease.MaxTTLSecs)
+	}
+	if cfg.InputLease.MaxWaitSecs != 30 {
+		t.Errorf("expected InputLease MaxWaitSecs 30, got %d", cfg.InputLease.MaxWaitSecs)
+	}
+	if cfg.InputLease.Mode != "off" {
+		t.Errorf("expected InputLease Mode 'off', got '%s'", cfg.InputLease.Mode)
+	}
+}
+
+func TestInputLeaseEnvOverrides(t *testing.T) {
+	os.Setenv("HB_INPUT_LEASE_DEFAULT_TTL_S", "300")
+	os.Setenv("HB_INPUT_LEASE_MAX_TTL_S", "900")
+	os.Setenv("HB_INPUT_LEASE_MAX_WAIT_S", "15")
+	os.Setenv("HB_INPUT_LEASE_MODE", "advisory")
+	defer os.Unsetenv("HB_INPUT_LEASE_DEFAULT_TTL_S")
+	defer os.Unsetenv("HB_INPUT_LEASE_MAX_TTL_S")
+	defer os.Unsetenv("HB_INPUT_LEASE_MAX_WAIT_S")
+	defer os.Unsetenv("HB_INPUT_LEASE_MODE")
+
+	cfg := DefaultConfig()
+	cfg.applyEnvOverrides()
+
+	if cfg.InputLease.DefaultTTLSecs != 300 {
+		t.Errorf("expected InputLease DefaultTTLSecs 300, got %d", cfg.InputLease.DefaultTTLSecs)
+	}
+	if cfg.InputLease.MaxTTLSecs != 900 {
+		t.Errorf("expected InputLease MaxTTLSecs 900, got %d", cfg.InputLease.MaxTTLSecs)
+	}
+	if cfg.InputLease.MaxWaitSecs != 15 {
+		t.Errorf("expected InputLease MaxWaitSecs 15, got %d", cfg.InputLease.MaxWaitSecs)
+	}
+	if cfg.InputLease.Mode != "advisory" {
+		t.Errorf("expected InputLease Mode 'advisory', got '%s'", cfg.InputLease.Mode)
+	}
+}
+
+func TestInputLeaseEnvInvalidModeRejected(t *testing.T) {
+	os.Setenv("HB_INPUT_LEASE_MODE", "bogus")
+	defer os.Unsetenv("HB_INPUT_LEASE_MODE")
+
+	cfg := DefaultConfig()
+	cfg.applyEnvOverrides()
+	if cfg.InputLease.Mode != "bogus" {
+		t.Fatalf("expected InputLease Mode 'bogus' from env, got '%s'", cfg.InputLease.Mode)
+	}
+	if err := cfg.validateInputLease(); err == nil {
+		t.Error("expected validation error for env-provided invalid mode, got nil")
+	}
+}
+
+func TestInputLeaseInvalidModeRejected(t *testing.T) {
+	for _, mode := range []string{"enforce", "OFF", "on", ""} {
+		cfg := DefaultConfig()
+		cfg.InputLease.Mode = mode
+		err := cfg.validateInputLease()
+		if err == nil {
+			t.Errorf("expected error for mode %q, got nil", mode)
+			continue
+		}
+		// The message must name both the offending value and the legal ones.
+		if !strings.Contains(err.Error(), mode) || !strings.Contains(err.Error(), "advisory") {
+			t.Errorf("error for mode %q should mention value and legal modes, got: %v", mode, err)
+		}
+	}
+}
+
+func TestInputLeaseNonPositiveRejected(t *testing.T) {
+	cases := []struct {
+		label string
+		field string
+		apply func(l *InputLeaseConfig)
+	}{
+		{"zero default_ttl_s", "default_ttl_s", func(l *InputLeaseConfig) { l.DefaultTTLSecs = 0 }},
+		{"negative default_ttl_s", "default_ttl_s", func(l *InputLeaseConfig) { l.DefaultTTLSecs = -1 }},
+		{"zero max_ttl_s", "max_ttl_s", func(l *InputLeaseConfig) { l.MaxTTLSecs = 0 }},
+		{"negative max_ttl_s", "max_ttl_s", func(l *InputLeaseConfig) { l.MaxTTLSecs = -10 }},
+		{"zero max_wait_s", "max_wait_s", func(l *InputLeaseConfig) { l.MaxWaitSecs = 0 }},
+		{"negative max_wait_s", "max_wait_s", func(l *InputLeaseConfig) { l.MaxWaitSecs = -5 }},
+	}
+	for _, tc := range cases {
+		cfg := DefaultConfig()
+		tc.apply(&cfg.InputLease)
+		if err := cfg.validateInputLease(); err == nil {
+			t.Errorf("expected error for %s, got nil", tc.label)
+		} else if !strings.Contains(err.Error(), tc.field) {
+			t.Errorf("error for %s should name the field, got: %v", tc.label, err)
+		}
+	}
+}
+
+func TestInputLeaseYAMLLoading(t *testing.T) {
+	// Create a temp config file
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	content := []byte(`
+input_lease:
+  default_ttl_s: 90
+  max_ttl_s: 450
+  max_wait_s: 20
+  mode: advisory
+`)
+	if err := os.WriteFile(configPath, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	if err := cfg.loadFile(configPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.InputLease.DefaultTTLSecs != 90 {
+		t.Errorf("expected InputLease DefaultTTLSecs 90, got %d", cfg.InputLease.DefaultTTLSecs)
+	}
+	if cfg.InputLease.MaxTTLSecs != 450 {
+		t.Errorf("expected InputLease MaxTTLSecs 450, got %d", cfg.InputLease.MaxTTLSecs)
+	}
+	if cfg.InputLease.MaxWaitSecs != 20 {
+		t.Errorf("expected InputLease MaxWaitSecs 20, got %d", cfg.InputLease.MaxWaitSecs)
+	}
+	if cfg.InputLease.Mode != "advisory" {
+		t.Errorf("expected InputLease Mode 'advisory', got '%s'", cfg.InputLease.Mode)
+	}
 }
 
 // Helper: loadFile loads config from a specific path for testing.

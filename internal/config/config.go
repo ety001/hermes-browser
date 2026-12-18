@@ -15,11 +15,12 @@ import (
 
 // Config is the top-level configuration structure.
 type Config struct {
-	Token     string        `yaml:"token"`
-	Server    ServerConfig  `yaml:"server"`
-	WebSocket WSConfig      `yaml:"websocket"`
-	Browser   BrowserConfig `yaml:"browser"`
-	Logging   LoggingConfig `yaml:"logging"`
+	Token      string           `yaml:"token"`
+	Server     ServerConfig     `yaml:"server"`
+	WebSocket  WSConfig         `yaml:"websocket"`
+	Browser    BrowserConfig    `yaml:"browser"`
+	Logging    LoggingConfig    `yaml:"logging"`
+	InputLease InputLeaseConfig `yaml:"input_lease"`
 }
 
 // ServerConfig holds MCP HTTP transport settings.
@@ -63,6 +64,25 @@ type LoggingConfig struct {
 	File  string `yaml:"file"`
 }
 
+// InputLeaseConfig holds the input lease settings
+// (docs/PLAN-INPUT-LEASE.md §3.4). The lease serializes foreground
+// input between drivers; Mode picks the enforcement behavior (§3.6).
+type InputLeaseConfig struct {
+	// DefaultTTLSecs is the lease duration in seconds used when a
+	// request does not specify ttl_s.
+	DefaultTTLSecs int `yaml:"default_ttl_s"`
+	// MaxTTLSecs is the upper clamp for a requested ttl_s.
+	MaxTTLSecs int `yaml:"max_ttl_s"`
+	// MaxWaitSecs is the server-side cap on a single blocking wait.
+	// The default of 30 is the landing point of invariant I7: MCP
+	// clients time out single tool calls well below a longer block,
+	// which would surface as a connection error instead of LEASE_HELD.
+	// Longer waits belong in the driver's client-side loop (§3.5).
+	MaxWaitSecs int `yaml:"max_wait_s"`
+	// Mode is the enforcement mode: off (default), advisory or strict.
+	Mode string `yaml:"mode"`
+}
+
 // tokenDir is the directory for token persistence.
 const tokenDir = "~/.hermes-browser"
 
@@ -81,6 +101,15 @@ func DefaultConfig() *Config {
 		},
 		Logging: LoggingConfig{
 			Level: "info",
+		},
+		InputLease: InputLeaseConfig{
+			DefaultTTLSecs: 120,
+			MaxTTLSecs:     600,
+			// 30s is invariant I7's landing point: the server must not
+			// block a single call longer than common MCP client timeouts
+			// (docs/PLAN-INPUT-LEASE.md §3.5).
+			MaxWaitSecs: 30,
+			Mode:        "off",
 		},
 	}
 }
@@ -107,6 +136,12 @@ func Load() (*Config, error) {
 
 	// Apply environment variable overrides
 	cfg.applyEnvOverrides()
+
+	// Validate input_lease after the env overrides so that invalid
+	// environment-provided values are rejected too.
+	if err := cfg.validateInputLease(); err != nil {
+		return nil, err
+	}
 
 	// WebSocket read limit: 0 means "not configured" — apply default.
 	if cfg.WebSocket.ReadLimit == 0 {
@@ -188,6 +223,46 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("HB_LOGGING_LEVEL"); v != "" {
 		c.Logging.Level = v
 	}
+	if v := os.Getenv("HB_INPUT_LEASE_DEFAULT_TTL_S"); v != "" {
+		if i, err := strconv.Atoi(v); err == nil {
+			c.InputLease.DefaultTTLSecs = i
+		}
+	}
+	if v := os.Getenv("HB_INPUT_LEASE_MAX_TTL_S"); v != "" {
+		if i, err := strconv.Atoi(v); err == nil {
+			c.InputLease.MaxTTLSecs = i
+		}
+	}
+	if v := os.Getenv("HB_INPUT_LEASE_MAX_WAIT_S"); v != "" {
+		if i, err := strconv.Atoi(v); err == nil {
+			c.InputLease.MaxWaitSecs = i
+		}
+	}
+	if v := os.Getenv("HB_INPUT_LEASE_MODE"); v != "" {
+		c.InputLease.Mode = v
+	}
+}
+
+// validateInputLease checks the input_lease settings. Load calls it after
+// the environment overrides so that invalid env-provided values are
+// rejected as well.
+func (c *Config) validateInputLease() error {
+	l := &c.InputLease
+	switch l.Mode {
+	case "off", "advisory", "strict":
+	default:
+		return fmt.Errorf("input_lease.mode must be one of off, advisory, strict, got %q", l.Mode)
+	}
+	if l.DefaultTTLSecs <= 0 {
+		return fmt.Errorf("input_lease.default_ttl_s must be positive, got %d", l.DefaultTTLSecs)
+	}
+	if l.MaxTTLSecs <= 0 {
+		return fmt.Errorf("input_lease.max_ttl_s must be positive, got %d", l.MaxTTLSecs)
+	}
+	if l.MaxWaitSecs <= 0 {
+		return fmt.Errorf("input_lease.max_wait_s must be positive, got %d", l.MaxWaitSecs)
+	}
+	return nil
 }
 
 // resolveTokens ensures tokens are properly set, auto-generating if needed.

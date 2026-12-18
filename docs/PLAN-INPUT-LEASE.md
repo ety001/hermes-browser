@@ -491,7 +491,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 
 ### 11.2 P1 租约核心
 
-- [ ] **P1-1 配置段 `input_lease`**
+- [x] **P1-1 配置段 `input_lease`**
   `internal/config/config.go`：新增 `InputLeaseConfig{DefaultTTLSecs, MaxTTLSecs, MaxWaitSecs int; Mode string}` 挂到 `Config`；`DefaultConfig` 给 120 / 600 / 30 / `off`（`max_wait_s` 默认 30 是不变量 I7 的落点）；`applyEnvOverrides` 支持 `HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`；`Load` 校验 `Mode ∈ {off, advisory, strict}`，非法值返回错误。
   DoD：`config_test.go` 覆盖默认值、环境变量、非法 mode。
 - [ ] **P1-2 `internal/lease` 状态机**
