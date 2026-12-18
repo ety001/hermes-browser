@@ -28,13 +28,13 @@ Chrome Extension (Manifest V3)
 ## 2. 一次请求的完整链路
 
 1. MCP 客户端 `tools/call` → mcp-go StreamableHTTPServer → 对应 handler goroutine（`internal/mcp/tools.go`）。
-2. handler 通过 `s.getActiveTabID(args)`（internal/mcp/server.go:47-89）解析目标 tab：
+2. handler 通过 `s.getActiveTabID(args)`（internal/mcp/server.go:108-169；优先级链在一个 `withTabState` 临界区内判定）解析目标 tab：
    优先级 **`s.lockedTabID` > 显式 `tab_id` 参数 > `s.lastTabID` > 激活 tab**（末级通过 list_tabs 查询 active）。
 3. `hub.SendCommand(method, params, tabID)`：生成 uuid、注册 response channel、经 WS 发出、阻塞等待（超时 = max(default_timeout,10s)+10s）。
 4. 扩展 `handleMessage`（background.js:292）异步分发 → resolveLockedTab 强制 lock 校验 → 执行 → 按 uuid 回送响应。
 5. Hub.HandleResponse 按 uuid 投递到等待的 channel。
 
-**注意**：`s.lastTabID` 只由"未加锁的 navigate / new_tab"设置（tools.go:286）；加锁期间的 navigate 在锁定 tab 内加载、不更新 lastTabID（tools.go:251-267）。因此一个长期运行、只做过加锁导航的 server 进程里 lastTabID 可能一直是 0——未加锁操作会落到激活 tab，这是预期行为而非 bug。
+**注意**：`s.lastTabID` 只由"未加锁的 navigate / new_tab"经 `setLastTab` 设置（tools.go:287、803）；加锁期间的 navigate 在锁定 tab 内加载、不更新 lastTabID（tools.go:251-268）。因此一个长期运行、只做过加锁导航的 server 进程里 lastTabID 可能一直是 0——未加锁操作会落到激活 tab，这是预期行为而非 bug。
 
 ## 3. Tab 定向与锁定语义（核心业务逻辑）
 
@@ -45,7 +45,7 @@ Chrome Extension (Manifest V3)
 | Go `internal/mcp/server.go` | `s.lockedTabID`（经 mutex 访问器读写） | lock_tab / unlock_tab handler | 本进程所有 MCP 客户端的所有工具调用（getActiveTabID 第一步） |
 | JS `extension/background.js` | `lockedTabID` | lock_tab / unlock_tab 命令 + tab 关闭自动释放 | 所有经 WS 到达的命令（resolveLockedTab，background.js:304-318） |
 
-lock_tab 会同时写两处（tools.go:727-755）。语义要点：
+lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 
 - **所有**内容类/导航类命令被 pin 到锁定 tab，即使显式传了别的 tab_id（lock 覆盖，不拒绝）。
 - `new_tab` 在锁定期间被拒（`TAB_LOCKED`）；navigate 在锁定 tab 内加载。
@@ -70,8 +70,8 @@ lock_tab 会同时写两处（tools.go:727-755）。语义要点：
 
 ### 3.4 navigate 的行为分叉
 
-- 未加锁：**总是新开 tab**（tools.go:237-269，"never hijack the user's currently active tab"），新 tab 自动成为激活 tab。副作用：agent 多轮导航会积累 tab，收尾应 close_tab。
-- 加锁：在锁定 tab 内加载（tools.go:251-267）。
+- 未加锁：**总是新开 tab**（tools.go:237-270，"never hijack the user's currently active tab"），新 tab 自动成为激活 tab。副作用：agent 多轮导航会积累 tab，收尾应 close_tab。
+- 加锁：在锁定 tab 内加载（tools.go:251-268）。
 
 ## 4. 并发模型与共享状态
 
@@ -86,7 +86,7 @@ lock_tab 会同时写两处（tools.go:727-755）。语义要点：
 
 | 状态 | 位置 | 并发风险 |
 |------|------|---------|
-| `s.lockedTabID` / `s.lastTabID` | internal/mcp/server.go（mutex 保护的 int 字段） | 已加 mutex：全部经访问器 `lockedTab` / `setLockedTab` / `lastTab` / `setLastTab` / `withTabState` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`，PR #3 / #5，2026-12-18）。跨扩展往返的"检查 → 写入"仍不原子（既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
+| `s.lockedTabID` / `s.lastTabID` | internal/mcp/server.go（mutex 保护的 int 字段） | 已加 mutex：全部经访问器 `lockedTab` / `setLockedTab` / `lastTab` / `setLastTab` / `withTabState` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`，PR #3 / #5，2026-12-18）。与扩展往返交错的状态读写仍不原子（`lock_tab` / `new_tab`；既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
 | `lockedTabID` | extension background.js | 浏览器级单值：多客户端语义 = **后锁者赢**，且一方持锁会劫持另一方全部操作（实测：agent A 锁 Gemini 后，agent B 不带 tab_id 的 execute_js 会被 pin 到 Gemini tab） |
 
 结论：**多客户端可以同时接入、只读操作可并行；但 lock 是互斥资源，必须短持有**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥的正式方案（input lease）见 docs/PLAN-INPUT-LEASE.md——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。
@@ -120,8 +120,8 @@ lock_tab 会同时写两处（tools.go:727-755）。语义要点：
 | D4 | resync_input 独立工具（静态注入，无 eval） | 修 React _valueTracker 不同步；严格 CSP 页面（AWS sign-in）eval 被拒，静态注入免疫 | background.js:242-270 |
 | D5 | 移除 ensureTabActive | executeScript 对后台 tab 有效，操作不应抢用户焦点 | background.js:416-418 |
 | D6 | screenshot 不自动激活 tab | 同 D5；宁可报 TAB_NOT_VISIBLE 也不 steal focus | background.js:517-525 |
-| D7 | 未加锁 navigate 必开新 tab | 永不劫持用户当前页 | tools.go:237-269 |
-| D8 | lock_tab 双写（Go + Extension）且全局 | 单用户自用产品，简化实现；副作用见 §4.2，per-session 隔离列入 backlog | tools.go:727-755 |
+| D7 | 未加锁 navigate 必开新 tab | 永不劫持用户当前页 | tools.go:237-270 |
+| D8 | lock_tab 双写（Go + Extension）且全局 | 单用户自用产品，简化实现；副作用见 §4.2，per-session 隔离列入 backlog | tools.go:728-757 |
 
 ## 7. 通信协议（WS 层）
 
