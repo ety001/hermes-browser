@@ -475,7 +475,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P0-3 替换裸访问**（已并入 P0-2 的 PR #3，无独立 PR）
   P0-2 的 DoD（grep 只命中访问器内部行）要求把全部 18 处裸访问一次替换完，所以这项工作随 PR #3 完成。原文还要求 `lock_tab` / `unlock_tab` / `new_tab` 三个 handler 的"读—判断—写"同处一个临界区——这对 `lock_tab` 与 `new_tab` 不可行：它们的检查与写入之间隔着一次扩展往返，要原子就只能持锁做 I/O（所有 handler 都会排在扩展延迟后面）。实际落地的口径：**纯内存的状态转换是原子的**（访问器 / `withTabState`）；跨 I/O 的"检查 → 往返 → 写入"保持原样，可能的交错（例如两个 `lock_tab` 并发时 server 记录的锁与扩展的锁不一致）是既有行为，由 P2-3"server 不再向扩展同步 lock"消除。
   DoD：`make build`、`make test` 通过；对外行为不变（PR #3 含 `tab_id=0` 的回归用例）。
-- [ ] **P0-4 会话身份助手**
+- [x] **P0-4 会话身份助手**
   新增 `internal/mcp/session.go`：`func sessionID(ctx context.Context) string`，取 `server.ClientSessionFromContext(ctx)`，为 nil 时返回 `""`。
   DoD：带会话与不带会话两种 ctx 的单测（用 `server.NewInProcessSession` + `MCPServer().WithContext`）。
 - [ ] **P0-5 并发回归测试**
