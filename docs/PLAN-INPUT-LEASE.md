@@ -126,6 +126,8 @@ acquire 时若被他人持有：wait_s>0 则阻塞等待（持有者 release/过
 | MCP 工具（agent 长连接会话） | **会话绑定**：租约记录 `owner_session = SessionID()`；renew/release 校验调用方会话 | LLM agent 不必保管 token，默认方式 |
 | CLI（每次调用都是新 MCP 会话） | **token**：acquire 返回 `lease_id`，CLI 存于 `~/.hermes-browser/lease/<holder>.token`（0600），后续调用携带 `lease_id` 参数 | ssh + xdotool 的 shell 侧驱动 |
 
+无会话身份（空 session）的调用方按会话比对永远不相等，必须用 `lease_id` 续租 / 释放；`input_lease_status` 对它返回 `owner_is_caller=false`。
+
 `input_lease_renew` 与 `input_lease_release` 接受可选 `lease_id` 参数：给了就按 token 校验，没给按会话校验。两条路径走同一个校验函数。
 
 `holder`（人可读名，如 `aws-sso-auth`、`gemini-brainstorm`）与 `purpose` 是登记信息，不参与鉴权。
@@ -496,7 +498,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P1-1 配置段 `input_lease`**
   `internal/config/config.go`：新增 `InputLeaseConfig{DefaultTTLSecs, MaxTTLSecs, MaxWaitSecs int; Mode string}` 挂到 `Config`；`DefaultConfig` 给 120 / 600 / 30 / `off`（`max_wait_s` 默认 30 是不变量 I7 的落点）；`applyEnvOverrides` 支持 `HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`；`Load` 校验 `Mode ∈ {off, advisory, strict}`，非法值返回错误。
   DoD：`config_test.go` 覆盖默认值、环境变量、非法 mode。
-- [ ] **P1-2 `internal/lease` 状态机**
+- [x] **P1-2 `internal/lease` 状态机**
   新增 `internal/lease/lease.go`：`Lease{ID, Holder, Purpose, OwnerSession, AcquiredAt, ExpiresAt}`；`Manager` 持有 `mu`、当前租约、可注入的 `now func() time.Time`。
   方法：`Acquire(holder, purpose, session, ttl, wait)`、`Renew(leaseID, session, ttl)`、`Release(leaseID, session)`、`Status(callerSession)`。
   要点：
