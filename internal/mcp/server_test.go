@@ -45,6 +45,8 @@ func TestAllToolsRegistered(t *testing.T) {
 		"scroll", "execute_js", "wait_for", "get_cookies", "list_tabs",
 		"switch_tab", "close_tab", "new_tab", "hover", "select_option",
 		"lock_tab", "unlock_tab", "get_field_state", "resync_input",
+		"input_lease_acquire", "input_lease_renew",
+		"input_lease_release", "input_lease_status",
 	}
 
 	if len(tools) != len(expectedTools) {
@@ -72,6 +74,11 @@ func TestToolDescriptions(t *testing.T) {
 		{"execute_js", 10}, {"wait_for", 10}, {"get_cookies", 10},
 		{"list_tabs", 5}, {"switch_tab", 10}, {"close_tab", 10},
 		{"new_tab", 5}, {"hover", 10}, {"select_option", 10},
+		// Input-lease descriptions are written for LLM agents (what the
+		// lease covers, what stays unaffected, release duty, wait cap,
+		// lease_id): keep them substantial.
+		{"input_lease_acquire", 100}, {"input_lease_renew", 50},
+		{"input_lease_release", 50}, {"input_lease_status", 50},
 	}
 
 	for _, tc := range cases {
@@ -107,6 +114,8 @@ func TestToolRequiredParams(t *testing.T) {
 		{"switch_tab", []string{"tab_id"}},
 		{"hover", []string{"selector"}},
 		{"select_option", []string{"selector", "value"}},
+		{"input_lease_acquire", []string{"holder"}},
+		{"input_lease_status", nil},
 	}
 
 	for _, tc := range cases {
@@ -149,6 +158,9 @@ func TestToolOptionalParams(t *testing.T) {
 		{"type", []string{"clear_first", "press_enter"}},
 		{"scroll", []string{"direction", "amount"}},
 		{"execute_js", []string{"return_value"}},
+		{"input_lease_acquire", []string{"purpose", "ttl_s", "wait_s"}},
+		{"input_lease_renew", []string{"ttl_s", "lease_id"}},
+		{"input_lease_release", []string{"lease_id"}},
 	}
 
 	for _, tc := range cases {
@@ -167,6 +179,17 @@ func TestToolOptionalParams(t *testing.T) {
 	}
 }
 
+// serverLocalTools are MCP tools that are pure server-side state and have
+// no corresponding WebSocket method: the input_lease_* tools talk only to
+// the in-process lease Manager (lease_tools.go) and never reach the
+// extension, so TestToolNamesMatchWSMethods excludes them.
+var serverLocalTools = map[string]bool{
+	"input_lease_acquire": true,
+	"input_lease_renew":   true,
+	"input_lease_release": true,
+	"input_lease_status":  true,
+}
+
 func TestToolNamesMatchWSMethods(t *testing.T) {
 	wsMethods := map[string]bool{
 		"navigate": true, "screenshot": true, "get_content": true,
@@ -180,6 +203,9 @@ func TestToolNamesMatchWSMethods(t *testing.T) {
 
 	s := newTestServer()
 	for name := range s.MCPServer().ListTools() {
+		if serverLocalTools[name] {
+			continue
+		}
 		if !wsMethods[name] {
 			t.Errorf("tool '%s' has no matching WS method constant", name)
 		}
