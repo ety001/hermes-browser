@@ -1,4 +1,4 @@
-.PHONY: build run dev clean lint test tidy deps verify
+.PHONY: build run dev clean lint test test-race tidy deps verify
 
 APP_NAME = hermes-browser
 
@@ -13,6 +13,9 @@ dev:
 
 test:
 	go test ./... -count=1 -v
+
+test-race:
+	go test -race ./...
 
 clean:
 	rm -f $(APP_NAME)

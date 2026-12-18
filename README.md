@@ -408,6 +408,7 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_brows
 ```bash
 make build      # compile Go binary
 make test       # run all tests (config, auth, ws, mcp)
+make test-race  # run all tests with the race detector enabled
 make verify     # start server + health check + MCP initialize + listTools
 make clean      # remove binary
 ```
