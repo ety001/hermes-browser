@@ -5,11 +5,13 @@
 ## 1. 部署与升级
 
 ```bash
-# 构建（本地构建规范：优先 docker buildx 无关；本项目是纯 Go 单二进制）
-cd ~/workspace/hermes-browser && make build && make test
+# 构建（纯 Go 单二进制）
+cd ~/workspace/hermes-browser && make build && make test      # P0-1 之后改用 make test-race
 
-# 服务侧（44.3 crossdesk 为例）：替换二进制 + 重启
-systemctl --user restart hermes-browser.service   # 或按 README §3 的单元名
+# 服务侧（44.3 crossdesk）：替换二进制 + 重启
+# 44.3 上是**系统级** systemd 单元（/etc/systemd/system/hermes-browser.service），不是 user 单元；
+# 二进制与配置都在 /root/Apps/hermes-browser/，以 root 运行。替换前先备份旧二进制。
+ssh crossdesk 'systemctl restart hermes-browser'
 curl -s http://127.0.0.1:19875/health             # → {"status":"ok","extension_connected":true}
 ```
 
@@ -22,8 +24,9 @@ curl -s http://127.0.0.1:19875/health             # → {"status":"ok","extensio
 仓库代码 ≠ 运行中二进制。排障前先确认 44.3 上跑的版本：
 
 ```bash
-ssh crossdesk 'ls -la ~/Apps/hermes-browser/hermes-browser; systemctl --user status hermes-browser.service | head -3'
-# 与本地 git HEAD 对比；行为与 docs/DESIGN.md 不符时优先怀疑版本落后
+ssh crossdesk 'systemctl status hermes-browser --no-pager | head -4; sha256sum /root/Apps/hermes-browser/hermes-browser'
+# 本地：sha256sum hermes-browser（make build 的产物）。两者一致才说明 44.3 跑的是当前代码；
+# 行为与 docs/DESIGN.md 不符时优先怀疑版本落后。
 ```
 
 ## 3. 故障排查速查

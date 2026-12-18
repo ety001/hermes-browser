@@ -1,6 +1,6 @@
 # 开发计划：前台输入租约（Input Lease）
 
-> 状态：待评审 → 评审通过后按 §4 分阶段执行
+> 状态：评审通过，执行中（2026-12-18 起）。两项决定已确认并落地：strict 取"必须持有"语义（§3.6）；`sso-watch.sh` 续期阈值已改为过期前 50 分钟（§3.5）。执行方式见 §11 执行约定，进度以 §11 的勾选为准。
 > 日期：2026-12-18
 > 关联：docs/DESIGN.md §3（tab 定向/lock）、§4（并发模型）；docs/OPERATIONS.md §4（多任务共存）、§5.2 backlog
 > backlog 映射：B1（mutex）→ P0；B11（租约核心）→ P1；B2（per-session lock）+ B12（强制模式）→ P2；B4 随 B2 顺带关闭
@@ -36,6 +36,13 @@
 | AWS auth 驱动已使用 hermes-browser MCP | tai-worker `~/.local/bin/sso-443-authorize.py`：`hb_client_from_config()`(L227)、`hb_tool()`(L265)，主循环 L742，`finally` L1127 | 租约做在 hermes-browser server 内即可被其遵守；**不需要独立锁文件 daemon** |
 | 未加锁时扩展按请求的 tab_id 执行 | background.js `resolveLockedTab`：`lockedTabID===0` 时原样返回 requestedTabId | per-session lock 可只在 server 侧实现，扩展无需改动 |
 | 后台 tab 读可行、screenshot 需可见 tab | DESIGN.md §3.2 | 租约不约束读路径 |
+| sso 脚本的 MCP 客户端只 initialize 一次，之后复用 `Mcp-Session-Id` | `sso-443-authorize.py`：`hb_client_from_config()`、`McpHttp._post()` | 租约按会话绑定可用，该脚本不需要 token |
+| sso 脚本经 MCP 只调用 `execute_js`、`get_field_state`、`list_tabs`、`resync_input` | 同上，全部调用点 | 都不在强制拒绝集合内，strict 不影响它 |
+| sso 脚本单次 MCP 调用默认超时 45 秒 | 同上：`hb_tool()` 的 `timeout=45` | 服务端长阻塞等待会先撞客户端超时，等待必须在客户端循环（§3.5） |
+| `sso-watch.sh` 是**过期后反应式**续期（阈值：距过期不足 2 分钟或已过期），30 分钟一检、25 分钟防抖 | tai-worker `~/.hermes/scripts/sso-watch.sh` | 不存在"续期提前量"；错过一次的代价是再等 ≤30 分钟（§3.5、§9 R2） |
+| 44.3 的 server 是**系统级** systemd 单元；二进制与配置在 `/root/Apps/hermes-browser/`，不在 PATH，也没有 `~/.hermes-browser/config.yaml` | `/etc/systemd/system/hermes-browser.service`、`ps` | CLI 必须用全路径并显式 `-c`（§3.3） |
+| CI 工作流名为 `release`，只在 release 发布时触发 | `.github/workflows/ci.yml` | 测试必须放进新的 workflow（P0-1） |
+| `tools.go` 有 21 处 `s.hub.SendCommand(`，错误处理分散在 19 处 | 代码检索 | "收到 TAB_CLOSED 清锁"没有现成落脚点，需先引入统一发送入口（P2-1） |
 
 > 修订说明：早期讨论倾向"flock 锁文件 / 微型 lease daemon"作为中立互操作点。核实后发现唯一的 crossdesk 侧驱动本来就经 hermes-browser MCP 通信，因此改为**server 内单一实现**，对外提供 MCP 工具与 CLI（可 ssh 调用）两个面——一套代码，无实现分歧。
 
@@ -123,13 +130,22 @@ acquire 时若被他人持有：wait_s>0 则阻塞等待（持有者 release/过
 
 `holder`（人可读名，如 `aws-sso-auth`、`gemini-brainstorm`）与 `purpose` 是登记信息，不参与鉴权。
 
+**混合流程（同一个 agent 既走 MCP 又走 CLI）必须有明确协议**，否则 strict 模式下会误拒：如果租约是 CLI 取得的（token 身份），agent 随后用 MCP 调 `switch_tab`，其会话既不是持有者会话也不带 token，会被当成"非持有者"。协议是"**MCP 会话为主，CLI 凭 token 加入**"：
+
+1. agent 用 MCP `input_lease_acquire` 取得租约（会话绑定），响应里有 `lease_id`。
+2. CLI 执行一次 `lease adopt --holder <h> --lease-id <id>`，把 `lease_id` 写入本地 token 文件。`adopt` 会校验 `lease_id` 有效且与 `<h>` 这条租约的 holder 一致——这只是防止把租约登记到错误的名字下，鉴权靠的仍然是 `lease_id` 本身。
+3. 之后每条 `lease exec --holder <h> -- …` 都凭该 token 续租；MCP 侧的 `switch_tab` 等按会话判定为持有者本人。
+4. 结束用 MCP `input_lease_release`。
+
+纯 CLI 流程（整个写序列不调任何前台变更类 MCP 工具）不需要第 1、2 步，直接 `exec` 即可。
+
 ### 3.3 接口
 
 **MCP 工具（4 个）**
 
 | 工具 | 参数 | 成功返回 | 被占时返回 |
 |------|------|---------|-----------|
-| `input_lease_acquire` | `holder`（必填）、`purpose`、`ttl_s`（默认取配置）、`wait_s`（默认 0，上限 600） | `{lease_id, holder, expires_in_s}` | `Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` |
+| `input_lease_acquire` | `holder`（必填）、`purpose`、`ttl_s`（默认取配置）、`wait_s`（默认 0，上限取 `max_wait_s`，默认 30；原因见 §3.5） | `{lease_id, holder, expires_in_s}` | `Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` |
 | `input_lease_renew` | `ttl_s`、`lease_id?` | `{expires_in_s}` | `Error [LEASE_NOT_OWNER]` 或 `LEASE_HELD`（已被他人取得） |
 | `input_lease_release` | `lease_id?` | `{released: true}` | `Error [LEASE_NOT_OWNER]` |
 | `input_lease_status` | — | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}` | — |
@@ -142,12 +158,15 @@ acquire 时若被他人持有：wait_s>0 则阻塞等待（持有者 release/过
 |--------|------|--------|
 | `status [--json]` | 查询并打印 | 0 |
 | `acquire --holder NAME [--purpose T] [--ttl S] [--wait S]` | 取得租约并保存 token | 0 成功；75 被占 |
-| `exec --holder NAME [--purpose T] [--ttl S] [--wait S] -- CMD…` | **续租或取得成功后**执行 CMD；不释放（释放显式调用） | CMD 的退出码；75 被占（不执行） |
+| `adopt --holder NAME --lease-id ID` | 把 MCP 取得的租约登记到本地 token 文件（混合流程第 2 步，§3.2） | 0；ID 无效或持有者不符 → 1 |
+| `exec --holder NAME [--purpose T] [--ttl S] [--wait S] -- CMD…` | **续租或取得成功后**执行 CMD；命令运行期间每 TTL/3 自动续租一次；不释放（释放显式调用） | CMD 的退出码；75 被占（不执行） |
 | `release [--holder NAME] [--force]` | 释放自己的租约；`--force` 释放任意租约（人工排障用） | 0 |
 
-CLI 通过本机 MCP HTTP 端点调用上述工具，token 取自 server 配置（`hermes-browser lease` 与 server 同机，信任边界不变）。
+CLI 通过本机 MCP HTTP 端点调用上述工具，token 取自 server 配置（CLI 与 server 同机、同用户，信任边界不变）。它必须能找到 server 用的那份配置——44.3 上二进制不在 PATH，也没有默认路径的配置文件，所以实际调用形式是全路径加显式 `-c`：
 
-`exec` 的定位：给 ssh + xdotool 这类"每条命令一个进程"的驱动用。一次写序列 = 若干次 `exec`（各自自动续租）+ 末尾一次 `release`。
+    ssh crossdesk '/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-browser/configs/deploy.yaml lease exec --holder gemini-brainstorm -- …'
+
+`exec` 的定位：给 ssh + xdotool 这类"每条命令一个进程"的驱动用。一次写序列 = 若干次 `exec`（各自自动续租）+ 末尾一次 `release`。命令运行期间的自动续租是为了覆盖单条长命令（如 2000 字 × 40ms ≈ 80 秒的 `xdotool type`）——只在开头续一次的话，命令还没跑完租约就可能过期。
 
 ### 3.4 配置
 
@@ -155,30 +174,38 @@ CLI 通过本机 MCP HTTP 端点调用上述工具，token 取自 server 配置�
 input_lease:
   default_ttl_s: 120      # 默认租期
   max_ttl_s: 600
-  max_wait_s: 600
+  max_wait_s: 30          # 服务端单次阻塞上限（不变量 I7）；更长的等待由驱动在客户端循环
   mode: off               # off | advisory | strict，见 §3.6
 ```
 
+环境变量：`HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`。
+
 ### 3.5 等待与优先级策略
 
-不做自动抢占。各驱动自行决定 `wait_s`，遵守统一纪律：**交互式任务只在整个写序列期间持有租约，等待回复/轮询期间必须释放。**
+不做自动抢占。各驱动自行决定等待方式，遵守统一纪律：**交互式任务只在整个写序列期间持有租约，等待回复/轮询期间必须释放。**
+
+**等待一律由驱动在客户端循环实现，单次 `wait_s ≤ 30`，不要依赖服务端长阻塞。** 这不只是约定，而是结构约束：服务端把单次阻塞钳制在 `max_wait_s`（默认 30 秒，不变量 I7）。原因：MCP 客户端对单次工具调用普遍有超时——sso 脚本的 `hb_tool()` 默认 45 秒，服务端若阻塞 180 秒，调用会先在客户端超时，表现为连接错误而不是 `LEASE_HELD`，驱动就无法区分"被占"和"server 挂了"。
 
 | 驱动 | `holder` | 策略 |
 |------|---------|------|
-| AWS SSO 续期 | `aws-sso-auth` | 开始前 `acquire(wait_s=180)`；超时仍被占 → Telegram 通知 + exit 1（沿用其 fail-closed 设计，30 分钟后 cron 重试） |
+| AWS SSO 续期 | `aws-sso-auth` | `acquire(wait_s=30)` 最多循环 6 次（累计 ≤180 秒）；仍未取得 → Telegram 通知 + exit 1（沿用其 fail-closed 设计，cron 稍后重试）。租期用 `ttl_s=300`：它的主循环每 5 秒一轮，但单轮内可能有多次 crossdesk 调用（各 45 秒超时），默认 120 秒在极端情况下不够 |
 | Gemini 头脑风暴 | `gemini-brainstorm` | 每个写序列 `exec --wait 0`；75 → 轮询 status；持有者是 `aws-sso-auth` 时告知用户预计 ≤15 分钟 |
 
-> 待核实 #1：AWS 续期错过一次尝试后 30 分钟才重试，`sso-watch.sh` 的续期提前量必须 ≥45 分钟才能容忍一次错过。P1.5 接入时核对提前量，不足则调大。
+> **关于 AWS 续期错过一次的代价（原"待核实 #1"）**：已核实，`sso-watch.sh` 没有"续期提前量"——它是过期后反应式的：只有 token 距过期不足 2 分钟或已过期才触发，30 分钟检查一次、25 分钟防抖。所以错过一次的代价是"再等 ≤30 分钟"，与它现有的"过期后最多 30 分钟才发现"是同一量级。**已决定并实施（2026-12-18）**：`sso-watch.sh` 的阈值改为"距过期不足 50 分钟即触发"，续期发生在过期之前，天然容忍一次错过；50 分钟 > 30 分钟检查间隔 + 余量，旧 token 能撑到下一轮。已用伪造缓存验证（剩余 49 分钟 → 续期，51 分钟 → 静默）。`sso-control.sh` 的 `status` 仍保留 2 分钟余量（判断真实有效性）。原脚本备份为 `sso-watch.sh.bak-20261218`，变更见 tai-worker `~/.hermes` 提交 645d6f9。
 
 ### 3.6 强制模式
 
 | 模式 | 行为 | 用途 |
 |------|------|------|
 | `off`（默认） | 不检查任何工具 | 单 agent 部署与过渡期，行为与现状一致 |
-| `advisory` | 前台变更类工具被非持有者调用时**照常执行**，响应末尾追加一行警告 `Warning [LEASE_HELD]: …` | 上线初期观察违规情况 |
-| `strict` | 前台变更类工具被非持有者调用时**拒绝**：`Error [LEASE_HELD]: …` | 所有驱动接入后开启（44.3 目标状态） |
+| `advisory` | 前台变更类工具被**非持有者**调用时照常执行，但做两件事：响应末尾追加 `Warning [LEASE_HELD]: …`；**在 server 日志写一行结构化记录**（固定前缀 `[input_lease]`，含工具名、调用会话、当前持有者） | 上线初期观察违规情况；这行日志是 P2 观察期唯一的数据来源 |
+| `strict` | 前台变更类工具要求**调用方必须持有租约**：无人持有时返回 `Error [LEASE_REQUIRED]: acquire the input lease before <tool>`；他人持有时返回 `Error [LEASE_HELD]: …`；两种情况都不执行 | 所有驱动接入后开启（44.3 目标状态） |
+
+strict 的语义是"必须持有"，不是"他人持有才拒"。后者留有竞态——调用方检查时无人持有、动手时别人已经取得；它还会让"从不开租约的驱动"永远游离在可见性之外。`LEASE_REQUIRED` 的错误文本要直接告诉 agent 下一步做什么（先 `input_lease_acquire`），这样 44.3 上的临时 agent 会话也能自我纠正。
 
 strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）不在 server 视野内，只能靠驱动通过 `lease exec` / MCP 工具自觉遵守。**因此 strict ≠ 绝对安全，它是"遵守者不被遵守者打扰"的保证。**
+
+已知限制：已加锁的 `navigate` 归为非前台变更（§2.3）。如果锁定的 tab 恰好是当前可见 tab、而且租约持有者正在操作它，这次导航会打断持有者。这是病态场景（持有者在别人的锁定 tab 里操作），为避免每次 `navigate` 多一次 `list_tabs` 往返，不改分类，记入 §9 R6。
 
 ### 3.7 兼容与降级
 
@@ -186,10 +213,12 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 
 | 调用面 | 不可用表现 | 降级动作 |
 |--------|-----------|---------|
-| MCP 工具 | server 返回 unknown tool（旧二进制）或 `NO_EXTENSION_CONNECTED` 之外的连接错误 | 驱动记 WARN 日志，**继续执行** |
-| CLI | 调用工具失败且错误为 unknown tool | 打印 WARN，**照常执行 CMD**（退出码取 CMD） |
+| MCP 工具 | JSON-RPC 错误码 `-32602`（`INVALID_PARAMS`，消息形如 `tool 'input_lease_acquire' not found`，即对端是旧二进制——mcp-go v0.53.0 的实际形态，实现时用测试固定）；或连接层错误（server 不可达） | 驱动记 WARN 日志，**继续执行** |
+| CLI | 同上两种（CLI 走的也是 MCP HTTP） | 打印 WARN，**照常执行 CMD**（退出码取 CMD） |
 
 `input_lease` 的 MCP 调用不经过扩展（纯 server 内状态），不受扩展断连影响。
+
+"不可用"只指上表两种情况。鉴权失败（401/403）与其它非预期错误**不属于不可用**，两个调用面都不降级：那是配置问题，应当暴露而不是被静默吞掉。
 
 ### 3.8 失败模式与恢复
 
@@ -199,7 +228,7 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 | agent 忘记 release | 同上，TTL 兜底 | status 可见持有者与剩余时间；advisory/strict 日志可统计 |
 | server 重启 | 租约丢失 | 持有者下次 renew/exec 得到 `LEASE_NOT_OWNER`；sso 脚本按 fail-closed 中止本次尝试 |
 | 两个驱动都走降级路径 | 并发写，回到现状 | 只在 server 未升级时发生；部署顺序见 §4 P1 |
-| 租约被占且都不让 | 交互方无限等 | `max_wait_s` 上限 + 75 退出码把决定权交还 agent |
+| 租约被占且都不让 | 交互方无限等 | 服务端单次最多阻塞 `max_wait_s`（默认 30 秒）；循环多少次由驱动自定（§3.5）；CLI 的 75 退出码把决定权交还 agent |
 
 ## 4. 阶段计划
 
@@ -221,10 +250,10 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 - 前置：P0 已合并。
 - 目标：提供 §3.3 的 4 个 MCP 工具与 CLI；`mode=off`，不强制。
 - 改动：
-  - 新增 `internal/lease/`：`Manager`（`mu` + 条件变量 + 当前租约 + 可注入的时钟）、`Acquire/Renew/Release/Status`、过期 sweeper；状态机单测。
+  - 新增 `internal/lease/`：`Manager`（`mu` + 广播 channel + 当前租约 + 可注入的时钟）、`Acquire/Renew/Release/Status`；惰性清理，不起后台 sweeper（见 P1-2）；状态机单测。
   - `internal/mcp/tools.go`：注册 4 个工具与 handler。
   - `internal/config`：`input_lease` 段 + 默认值 + 环境变量 `HB_INPUT_LEASE_*`。
-  - 新增 `internal/cli/lease.go` + `cmd/server/main.go` 子命令解析（注意保留现有 `-c` 参数）：HTTP MCP 客户端、token 文件读写、退出码 75。
+  - 新增 `internal/cli/lease.go` + `cmd/server/main.go` 子命令解析（注意保留现有 `-c` 参数）：HTTP MCP 客户端、token 文件读写、`adopt`、命令期间自动续租、退出码 75。
 - 验收：
   - 单测覆盖：acquire/TTL 过期/非持有者 renew 与 release 被拒/`wait_s` 内被 release 唤醒/`wait_s` 超时返回持有者信息。
   - CLI 集成测试：两个终端 A `acquire` → B `exec --wait 0` 退出 75 且不执行 CMD → A `release` → B `exec` 成功。
@@ -240,27 +269,28 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 - 目标：两个现有驱动遵守租约（§5）。
 - 改动：tai-worker `sso-443-authorize.py`；skill `gemini-brainstorm-443`；docs（§8）。
 - 验收：
-  - 模拟占用：CLI `acquire --holder test-blocker` 后运行 auth 驱动的租约段（dry 路径），日志显示等待并在 180s 后通知退出；释放后正常取得。
+  - 模拟占用：CLI `acquire --holder test-blocker` 后运行 auth 驱动的租约段（dry 路径），日志显示每 30 秒重试一次、累计 180 秒后通知退出；释放后正常取得。
   - Gemini 流程：占用期间读操作全部正常，写操作得到 75 并轮询；释放后写成功。
   - 下一次真实续期窗口后查 `~/.hermes/logs/sso-443-authorize-*.log` 确认 acquire/renew/release 三条记录齐全。
-  - 核对并记录 §3.5 待核实 #1 的续期提前量。
 
 ### P2 会话隔离与强制（B2 + B12，顺带关闭 B4）
 
-> 任务：P2-1 ～ P2-8（见 §11）
-- 前置：P1.5 完成（两个驱动已遵守租约）。强制钩子在本阶段才实现，所以 **44.3 在本阶段部署时才切 `advisory`**；观察 ≥1 周、`LEASE_HELD` 警告无未解释来源后，仅改配置切 `strict`（P2-8）。
+> 任务：P2-1 ～ P2-9（见 §11）
+- 前置：P1.5 完成（两个驱动已遵守租约）。强制钩子在本阶段才实现，所以 **44.3 在本阶段部署时才切 `advisory`**；观察 ≥1 周、`[input_lease]` 日志里的违规记录无未解释来源后，仅改配置切 `strict`（P2-9）。
 - 目标：tab lock 改 per-session；交付 advisory / strict 两种强制模式。
 - 改动：
+  - **先引入统一发送入口**（如 `s.sendCmd(ctx, method, params, tabID)`），把 `tools.go` 里全部 21 处 `s.hub.SendCommand(` 改走它。原因：错误处理分散在 19 处，"收到 `TAB_CLOSED` 时清锁"没有现成落脚点。这一步是纯重构，单独成任务（P2-1），先于本阶段其余改动合并。
   - `lockedTabID`/`lastTabID` 改为 `map[sessionID]int`；`getActiveTabID` 按会话解析。
-  - server **不再**向扩展下发 `lock_tab`/`unlock_tab`（扩展侧命令保留以兼容手工/旧客户端，文档标为 legacy）；每条命令显式携带会话解析出的 tab_id。
-  - server 接管两件原本由扩展做的事：锁定期间拒绝 `new_tab`（已有）；锁定的 tab 被关闭时清除该会话的锁（监听 `TAB_CLOSED` 错误）。
-  - 强制钩子 `checkFrontendLease(ctx, mutating)`，拒绝集合严格等于 §2.3"前台变更"四项；`close_tab` 与 `navigate` 按条件判定。
+  - 在统一入口里：server **不再**向扩展下发 `lock_tab`/`unlock_tab`（扩展侧命令保留以兼容手工/旧客户端，文档标为 legacy）；每条命令显式携带会话解析出的 tab_id；响应为 `TAB_CLOSED` / `TAB_NOT_FOUND` 且该 tab 正是本会话锁定的 tab 时，清除该会话的锁（接管扩展原有的自动释放，background.js:432-439）。
+  - 不带 `tab_id` 的 `lock_tab`（"锁当前可见 tab"）改由 server 用 `list_tabs` 的 active 项解析，不再借助扩展的 `lock_tab` 命令——后者会设置扩展的全局锁。
+  - 强制钩子 `checkFrontendLease(ctx, toolName)`，拒绝集合严格等于 §2.3"前台变更"四项；`close_tab` 与 `navigate` 按条件判定；advisory 写 `[input_lease]` 日志；strict 返回 `LEASE_REQUIRED` / `LEASE_HELD`（§3.6）。
   - 无 MCP 会话身份的调用（空 sessionID）：lock 退回全局单值行为（保持旧客户端兼容），记 WARN。
 - 验收：
   - 两个 MCP 客户端各自 lock 不同 tab，并发 `get_content` 各自命中自己的 tab。
   - 会话 A `navigate`（未加锁）不再影响会话 B 的 `lastTabID`（B4 关闭）。
-  - advisory：非持有者 `switch_tab` 执行成功且响应带 `Warning [LEASE_HELD]`。
-  - strict：同一调用返回 `Error [LEASE_HELD]`；持有者不受影响；后台通道工具与 `lock_tab` 永不被拒（不变量 I1）。
+  - 锁定的 tab 被关闭后，该会话的下一次操作不再指向失效 tab。
+  - advisory：非持有者 `switch_tab` 执行成功、响应带 `Warning [LEASE_HELD]`，且 server 日志出现对应的 `[input_lease]` 行。
+  - strict：无人持有时同一调用返回 `LEASE_REQUIRED`，他人持有时返回 `LEASE_HELD`；持有者不受影响；后台通道工具与 `lock_tab` 永不被拒（不变量 I1）。
   - 扩展不重载（本阶段不改 `extension/`）。
 - 回滚：`mode` 改回 `off` 立即关闭强制；per-session lock 需回退二进制（无持久化状态）。
 
@@ -278,21 +308,23 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 
 ### 5.1 MCP 会话型驱动（以 `sso-443-authorize.py` 为例）
 
-1. 在**第一个前台变更动作之前**取得租约（该脚本：`close_stale_aws_tabs()` / `open_auth_tab()` 之前）：
-   `hb_tool('input_lease_acquire', {holder:'aws-sso-auth', purpose:'<profile> renew', ttl_s:120, wait_s:180})`
-2. 工具不存在 → 记 WARN 继续（§3.7）。`LEASE_HELD` 超时 → 通知 + exit 1。
-3. 主循环每轮 renew 一次（该脚本：L742 循环顶部）。renew 得到 `LEASE_NOT_OWNER` → 视为丢失租约，`acquire(wait_s=30)` 重取，失败则中止本次并通知（fail-closed）。
-4. `finally` 中 best-effort release（该脚本：L1127）。
-5. 整个持有期不超过自身 deadline；不得在持有期内做任何需要人工介入的等待。
+前提已核实：该脚本的 `hb_client_from_config()` 只 initialize 一次，并在整个生命周期复用 `Mcp-Session-Id`，所以会话绑定直接可用，不需要 `lease_id`。它经 MCP 调用的工具（`execute_js`、`get_field_state`、`list_tabs`、`resync_input`）都不在强制拒绝集合内，strict 模式不会影响它。
 
-> 待核实 #2：该脚本的 hb 客户端是否整个生命周期只 initialize 一次（会话绑定生效的前提）。若每次调用新建会话，则改用 `lease_id` 参数（token 模式）。P1.5 动手时先确认。
+1. 在**第一个前台变更动作之前**取得租约（该脚本：`close_stale_aws_tabs()` / `open_auth_tab()` 之前）。`hb` 为 `None`（server 不可用）时跳过本节全部步骤并记 WARN（§3.7）。
+2. 等待在客户端循环：`acquire(wait_s=30)` 最多 6 次。单次调用不要超过 30 秒——`hb_tool()` 默认超时 45 秒，服务端长阻塞会先在客户端超时。仍未取得 → 通知 + exit 1（沿用其 fail-closed 设计）。
+3. 租期用 `ttl_s=300`（理由见 §3.5）。
+4. 主循环每轮 renew 一次（该脚本：L742 循环顶部，每轮 5 秒）。renew 得到 `LEASE_NOT_OWNER` → 视为丢失租约，重取一次（同样 ≤30 秒），失败则中止本次并通知（fail-closed）。
+5. `finally` 中 best-effort release（该脚本：L1127）。
+6. 整个持有期不超过自身 deadline；不得在持有期内做任何需要人工介入的等待。
+
+P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_field_state` 传了 `tab_id`，但工具 schema 没有这个参数，实际靶向取决于当时的锁或激活 tab。per-session lock 落地后，它可以在开头锁定自己的授权 tab，获得确定性定向。
 
 ### 5.2 Shell 型驱动（以 skill `gemini-brainstorm-443` 为例）
 
-1. 写序列内每条 OS 级命令包一层：
-   `ssh crossdesk 'hermes-browser lease exec --holder gemini-brainstorm --purpose "BS-NNN" -- env DISPLAY=:10 XAUTHORITY=… xdotool …'`
+1. 写序列内每条 OS 级命令包一层。CLI 在 44.3 上不在 PATH，也没有默认配置，必须全路径加 `-c`：
+   `ssh crossdesk '/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-browser/configs/deploy.yaml lease exec --holder gemini-brainstorm --purpose "BS-NNN" -- env DISPLAY=:10 XAUTHORITY=… xdotool …'`
 2. 序列结束（点完发送）立即 `lease release --holder gemini-brainstorm`；轮询回复期间不持有。
-3. 需要截图时的 `switch_tab` 属前台变更：P2 strict 前先用 MCP 工具取租约（会话绑定），或改用 DOM 读替代截图。
+3. 写序列里如果要用 MCP 调前台变更类工具（截图前的 `switch_tab`），走 §3.2 的混合流程：MCP `input_lease_acquire` → CLI `lease adopt --holder gemini-brainstorm --lease-id <id>` → `exec …` → MCP `input_lease_release`。P2 strict 上线后这是硬性要求，否则 `switch_tab` 会被拒；P1.5 接入时就按这个写。
 4. `exec` 退出 75：不重试写入；轮询 `status`；`holder=aws-sso-auth` 时告知用户预计 ≤15 分钟，其余持有者超过 TTL 仍未释放时报告用户。
 
 ### 5.3 新驱动清单
@@ -303,10 +335,10 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 
 | 层 | 内容 | 阶段 |
 |----|------|------|
-| 单元 | 状态机全路径；时钟可注入以测 TTL；`-race` | P1 |
+| 单元 | 状态机全路径；时钟可注入以测 TTL 与 `max_wait_s` 钳制；`-race` | P1 |
 | 单元 | 会话并发 lock / lease / navigate 混跑 `-race` | P0、P2 |
-| 集成 | CLI 双终端竞争；降级路径；退出码 | P1 |
-| 集成 | 两 MCP 客户端隔离；advisory / strict 行为 | P2 |
+| 集成 | CLI 双终端竞争；`adopt`；命令期间自动续租；降级路径；退出码 | P1 |
+| 集成 | 两 MCP 客户端隔离；advisory / strict 行为（`LEASE_REQUIRED`、`LEASE_HELD`、`[input_lease]` 日志） | P2 |
 | 端到端（44.3） | §4 P1.5 的三条验收 | P1.5 |
 | 回归 | 现有单 agent 流程在 `mode=off` 下零差异（`make test` + 手工冒烟） | 每阶段 |
 
@@ -316,17 +348,18 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 
 - **I1** 读路径永不因租约被阻塞或拒绝（后台通道工具、`lock_tab`、读类工具不在拒绝集合内）。
 - **I2** 任一时刻至多一条有效租约；到期即失效；非持有者不能续租或释放。
-- **I3** 租约不可用 = 无租约：MCP 面与 CLI 面降级行为一致（都是继续执行）。
+- **I3** 租约不可用 = 无租约：MCP 面与 CLI 面降级行为一致（都是继续执行）。"不可用"仅指旧二进制（`-32602`）与连接不可达两种，鉴权失败不在其列（§3.7）。
 - **I4** 租约不改变任何操作的 tab 定向；tab lock 不改变租约状态。
 - **I5** server 重启 = 租约释放；持有者可通过 renew/status 感知。
 - **I6** 强制默认关闭；拒绝集合完全等于 §2.3 枚举。
+- **I7** 服务端单次阻塞不超过 `max_wait_s`（默认 30 秒），从结构上保证单次调用不会撞上常见的 MCP 客户端超时；更长的等待只能由驱动在客户端循环完成。
 
-| 阶段 | I1 | I2 | I3 | I4 | I5 | I6 |
-|------|----|----|----|----|----|----|
-| P0 | 现状 | 不适用 | 现状 | 现状 | 不适用 | 无强制（满足） |
-| P1 | 满足（无强制） | 满足 | 满足（工具与 CLI 同时交付） | 满足（租约与定向无交集） | 满足 | 满足（`mode=off` 默认） |
-| P1.5 | 满足 | 满足 | 满足（两个驱动实现同一降级规则） | 满足 | 满足（sso 脚本对 renew 失败 fail-closed） | 满足 |
-| P2 | 满足（拒绝集合不含读类） | 满足 | 满足 | 满足（lock 与 lease 分别按会话/全局管理，互不读写对方状态） | 满足 | 满足（advisory 先于 strict） |
+| 阶段 | I1 | I2 | I3 | I4 | I5 | I6 | I7 |
+|------|----|----|----|----|----|----|----|
+| P0 | 现状 | 不适用 | 现状 | 现状 | 不适用 | 无强制（满足） | 不适用 |
+| P1 | 满足（无强制） | 满足 | 满足（工具与 CLI 同时交付） | 满足（租约与定向无交集） | 满足 | 满足（`mode=off` 默认） | 满足（`max_wait_s` 默认 30） |
+| P1.5 | 满足 | 满足 | 满足（两个驱动实现同一降级规则） | 满足 | 满足（sso 脚本对 renew 失败 fail-closed） | 满足 | 满足（两个驱动都按 ≤30 秒循环） |
+| P2 | 满足（拒绝集合不含读类） | 满足 | 满足 | 满足（lock 与 lease 分别按会话/全局管理，互不读写对方状态） | 满足 | 满足（advisory 先于 strict） | 满足 |
 
 跨文档一致性：P2 合并前，DESIGN.md §3.1"lock 浏览器级全局"与 §4.2 仍是准确描述；P2 合并时同步改写（§8）。
 
@@ -339,7 +372,7 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 | docs/DESIGN.md：新增"前台租约"小节与 ADR（单一实现而非锁文件 daemon、TTL 必要性、拒绝集合定义） | | ✓ | | |
 | docs/DESIGN.md §4.2：标记已加 mutex（B1 落地） | ✓ | | | |
 | docs/DESIGN.md §3.1/§4.2：lock 改 per-session、扩展 lock 标 legacy、`lastTabID` 按会话 | | | | ✓ |
-| docs/OPERATIONS.md §4：pgrep 约定替换为租约流程；排障加 `LEASE_HELD`、`lease release --force` | | ✓ | ✓ | ✓ |
+| docs/OPERATIONS.md §4：pgrep 约定替换为租约流程；排障加 `LEASE_HELD` / `LEASE_NOT_OWNER` / `LEASE_REQUIRED`、`[input_lease]` 日志、`lease release --force` | | ✓ | ✓ | ✓ |
 | docs/OPERATIONS.md §5：B1 落地；B11/B12 状态更新，B4 标记关闭 | ✓ | ✓ | | ✓ |
 | README 工具表与数量 | | ✓ | | |
 
@@ -348,10 +381,15 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 | # | 内容 | 处理 |
 |---|------|------|
 | R1 | strict 模式给人"绝对安全"的错觉 | §3.6 明确边界；文档与工具描述都写明只约束经 server 的工具 |
-| R2 | sso 续期因租约错过一次，30 分钟后才重试 | 待核实 #1；提前量不足则调大 sso-watch 的触发阈值 |
+| R2 | sso 续期因租约错过一次，要等下一次 cron（≤30 分钟，另有 25 分钟防抖） | 已消除：`sso-watch.sh` 阈值已改为过期前 50 分钟触发（§3.5，2026-12-18 实施），错过一次后旧 token 仍撑到下一轮 |
 | R3 | LLM agent 持有租约后忘记 release | TTL 兜底；skill 明确"序列结束即 release"；status 可见 |
 | R4 | 44.3 server 升级窗口内新旧驱动并存 | P1 先于 P1.5 部署；旧驱动在 `mode=off` 下不受影响 |
 | R5 | per-session lock 改变了"锁全局生效"这一现有认知 | 仅影响多客户端并发场景；单 agent 无感；DESIGN.md 同步 |
+| R6 | 已加锁的 `navigate` 在"锁定 tab 恰为可见 tab 且他人持有租约"时会打断持有者 | 病态场景，记为已知限制（§3.6），不改分类 |
+| R7 | 服务端长阻塞等待撞上 MCP 客户端超时，驱动把"被占"误判为"server 挂了" | 等待一律客户端循环、单次 ≤30 秒（§3.5） |
+| R8 | strict 上线后，"CLI 持租约 + MCP 调 `switch_tab`"的混合流程被误拒 | §3.2 混合流程协议 + CLI `adopt`；P1.5 接入 skill 时即按此实现 |
+| R9 | CLI 在 44.3 上找不到配置（不在 PATH、无默认配置文件） | 调用形式固定为全路径 + `-c`（§3.3）；P1-11 在 44.3 实测 |
+| R10 | "收到 TAB_CLOSED 清锁"需要先重构全部命令发送点 | P2-1 作为独立纯重构任务先行，21 处调用点逐个迁移并有测试兜底 |
 | OQ1 | 人工经 crossdesk 直接操作 44.3 时，租约是否应自动失效 | crossdesk 有"人工暂停"概念但未见可订阅事件；P3 调研 |
 | OQ2 | 同一 tab 被两个会话同时 lock 后的合成操作交错 | 定向与独占正交所致，当前无此场景；出现时再评估"tab 级写互斥" |
 
@@ -360,9 +398,9 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 | 阶段 | 估算 | 备注 |
 |------|------|------|
 | P0 | 0.5 天 | 纯重构 + 测试 |
-| P1 | 2 天 | 租约包 0.5、工具与配置 0.5、CLI 1（含集成测试） |
+| P1 | 2 天 | 租约包与测试 0.5、工具与配置 0.5、CLI 1.5（含 `adopt`、命令期间自动续租、集成测试） |
 | P1.5 | 0.5 天 | 两个驱动各几处改动 + 真实验证依赖下一次续期窗口 |
-| P2 | 1.5 天 | per-session lock 1、强制钩子 0.5 |
+| P2 | 1.5 天 | 统一发送入口 1、per-session lock 1、强制钩子 0.5（advisory 观察期是日历时间，不计入） |
 | P3 | 按需 | |
 
 关键路径：P0 → P1 → P1.5 → P2（部署后以 advisory 观察 ≥1 周，再仅改配置切 strict）→ P3 按需。
@@ -371,19 +409,24 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 
 任务 ID = `阶段-序号`（如 `P1-4`）。它与 §5.2（OPERATIONS.md）backlog 的 `B#` 编号是**两套体系**，不要混用：`B#` 表示"要做的事"，`P?-?` 表示"这次怎么做"。
 
-执行约定：
+执行约定（2026-12-18 定稿）：
 
-- **分支**：每阶段一个分支、一个 PR，从最新的 master 拉出：`feat/lease-p0`、`feat/lease-p1`、`feat/lease-p1.5`、`feat/lease-p2`。合并后回 master pull 再开下一分支，不在已合并分支上继续提交。
-- **提交**：一个任务一个提交，沿用仓库现有前缀（`feat:` / `fix:` / `docs:` / `test:`），如 `feat: register input_lease tools (P1-4)`。
-- **合并门槛**：`make lint && make test-race` 通过 + 该阶段在 §8 的文档项完成 + §7 对应行的不变量逐条核对。
+- **一个 todo 一个 PR**。分支从最新的 master 拉出，命名 `todo/<任务ID>-<短名>`（如 `todo/P0-1-test-workflow`）；PR 以 squash 方式合并进 master，合并后删除分支、本地回 master pull，再开下一个。不在已合并分支上继续提交。
+- **每个 todo 固定三步**：
+  1. **开发**：子代理（magpie / `zhipu/glm-5.3-flash`）按任务描述实现并满足 DoD，在分支上提交。
+  2. **审计**：另开一个子代理（magpie / `zhipu/glm-5.4`）审计该 PR 并直接修复，直到 PR 自洽——代码、测试、文档三者一致，`make lint && make test-race` 通过，§7 对应行的不变量逐条核对无问题。
+  3. **合并**：编排者复核后 squash merge。
+- **提交信息**沿用仓库现有前缀（`feat:` / `fix:` / `docs:` / `test:`），并带任务 ID，如 `feat: register input_lease tools (P1-4)`。
+- **状态与文档随 PR 走**：每个 PR 必须同时包含该任务在 §11 的勾选（`[ ]` → `[x]`）和它在 §8 对应的文档更新；审计子代理把"文档是否与代码一致、勾选是否到位"列为必查项。合并即代表状态已更新。
+- **非代码任务**（部署到 44.3、端到端验证、外部脚本与 skill 的修改）没有 GitHub PR：由编排者直接执行，同样要满足 DoD，勾选与文档在随后的第一个 PR 里补上。涉及运行中系统的步骤（替换 44.3 二进制并重启、改 AWS auth 脚本）执行前先确认没有正在进行的前台任务。
 - **发布点**：P0、P1 结束时各发布一次二进制到 44.3（P1.5 依赖 P1 已部署）；P2 结束发布一次。
-- **勾选**：任务完成即把 `[ ]` 改 `[x]`，并在 OPERATIONS.md §5.2 同步对应 `B#` 状态。
+- **backlog 同步**：OPERATIONS.md §5.2 的 `B#` 状态随相关任务的 PR 一并更新。
 
 ### 11.0 总览
 
 | ID | 任务 | 依赖 | 估算 |
 |----|------|------|------|
-| P0-1 | CI 补测试与竞态检测 | — | 0.5h |
+| P0-1 | 新建 test workflow（push / PR 触发）与 `make test-race` | — | 0.5h |
 | P0-2 | `Server` 状态加锁 | P0-1 | 0.5h |
 | P0-3 | 替换 18 处裸字段访问 | P0-2 | 1h |
 | P0-4 | 会话身份助手 `sessionID(ctx)` | — | 0.25h |
@@ -397,34 +440,35 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 | P1-5 | 更新既有工具测试 | P1-4 | 0.5h |
 | P1-6 | handler 双会话单测 | P1-4 | 1h |
 | P1-7 | 配置加载拆分 `LoadFrom` | — | 0.5h |
-| P1-8 | CLI `hermes-browser lease` | P1-4、P1-7 | 3h |
-| P1-9 | CLI 集成测试 | P1-8 | 1.5h |
+| P1-8 | CLI `hermes-browser lease`（含 `adopt`、命令期间自动续租） | P1-4、P1-7 | 3.5h |
+| P1-9 | CLI 集成测试 | P1-8 | 2h |
 | P1-10 | 文档同步 | P1-9 | 1.5h |
 | P1-11 | 合并、发布、部署 44.3 与冒烟 | P1-10 | 0.5h |
-| P1.5-1 | 核实 #2：hb 客户端会话生命周期 | P1-11 | 0.25h |
-| P1.5-2 | 核实 #1：sso-watch 续期提前量 | — | 0.25h |
-| P1.5-3 | 改 `sso-443-authorize.py` | P1.5-1、P1.5-2 | 1h |
+| P1.5-1 | 核实 #2：hb 客户端会话生命周期（**已完成**：会话绑定可用） | — | 已完成 |
+| P1.5-2 | 核实 #1：sso-watch 续期提前量（**已完成**：反应式续期，无提前量） | — | 已完成 |
+| P1.5-3 | 改 `sso-443-authorize.py` | P1-11 | 1h |
 | P1.5-4 | 改 skill `gemini-brainstorm-443` | P1-11 | 1h |
 | P1.5-5 | 44.3 端到端验证 | P1.5-3、P1.5-4 | 1h |
 | P1.5-6 | 文档：OPERATIONS §4 改写、holder 登记 | P1.5-5 | 0.5h |
-| P2-1 | tab 状态按会话化 | P1.5 完成 | 3h |
-| P2-2 | 停止向扩展同步 lock；server 侧清锁 | P2-1 | 1h |
-| P2-3 | 强制钩子与四个调用点 | P2-1 | 1.5h |
-| P2-4 | 隔离与强制模式测试 | P2-2、P2-3 | 2h |
-| P2-5 | 文档：DESIGN 重写、backlog 关闭 | P2-4 | 1.5h |
-| P2-6 | 合并、部署，44.3 切 advisory | P2-5 | 0.5h |
-| P2-7 | 观察 ≥1 周 `LEASE_HELD` 来源 | P2-6 | 日历时间 |
-| P2-8 | 切 strict 与回归冒烟 | P2-7 | 0.5h |
-| P3-1 | `status --json` 接入监控 | P2-8 | 按需 |
-| P3-2 | 占用超时 Telegram 通知 | P2-8 | 按需 |
+| P2-1 | 统一发送入口 `sendCmd`，迁移全部 21 处调用 | P1.5 完成 | 2h |
+| P2-2 | tab 状态按会话化 | P2-1 | 2h |
+| P2-3 | 停止向扩展同步 lock；server 侧清锁；可见 tab 解析 | P2-2 | 1h |
+| P2-4 | 强制钩子与四个调用点（含 `[input_lease]` 日志） | P2-2 | 1.5h |
+| P2-5 | 隔离与强制模式测试 | P2-3、P2-4 | 2h |
+| P2-6 | 文档：DESIGN 重写、backlog 关闭 | P2-5 | 1.5h |
+| P2-7 | 合并、部署，44.3 切 advisory | P2-6 | 0.5h |
+| P2-8 | 观察 ≥1 周 `[input_lease]` 日志来源 | P2-7 | 日历时间 |
+| P2-9 | 切 strict 与回归冒烟 | P2-8 | 0.5h |
+| P3-1 | `status --json` 接入监控 | P2-9 | 按需 |
+| P3-2 | 占用超时 Telegram 通知 | P2-9 | 按需 |
 | P3-3 | 调研 OQ1（人工接管） | — | 按需 |
 | P3-4 | 评估 OQ2（同 tab 并发写） | — | 按需 |
 
 ### 11.1 P0 基线加固（`feat/lease-p0`）
 
-- [ ] **P0-1 CI 补测试与竞态检测**
-  现状：`.github/workflows/ci.yml` 只做构建、打包、上传，**不跑任何测试**。新增 `test` job（`go vet ./...` + `go test -race ./...`）；`Makefile` 增加 `test-race` 目标，并把 `lint` 改为 `go vet`（现有）不动。
-  DoD：推分支触发 CI 且 `test` job 通过；本地 `make test-race` 通过。
+- [ ] **P0-1 新建 test workflow 与 `make test-race`**
+  现状：`.github/workflows/ci.yml` 的工作流名是 `release`，**只在 release 发布时触发**，而且只做构建、打包、上传，不跑任何测试。所以不能把测试加进这个文件——加了也只在发版时跑。新建 `.github/workflows/test.yml`（`on: push` 与 `pull_request`），内容为 `go vet ./...` + `go test -race ./...`，Go 版本沿用 release 工作流里钉死的 `1.27.3`（安全原因，见提交 956893a）。`Makefile` 增加 `test-race` 目标；现有 `lint`（`go vet`）不动。
+  DoD：向任务分支（`todo/P0-1-test-workflow`）推送后 test workflow 运行并通过；本地 `make test-race` 通过。
 - [ ] **P0-2 `Server` 状态加锁**
   `internal/mcp/server.go`：`Server` 增加 `mu sync.Mutex`；`lockedTabID`、`lastTabID` 保持字段名，但只经访问器读写：`lockedTab()`、`setLockedTab(id)`、`lastTab()`、`setLastTab(id)`，以及一个把"检查+赋值"包进同一临界区的 `withTabState(func(locked, last int) (locked, last int))`。
   DoD：`grep -n "\.lockedTabID\|\.lastTabID" internal/mcp/*.go` 只命中访问器内部的行。
@@ -441,13 +485,13 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
   `docs/OPERATIONS.md` §5.1 加一行"B1 已落地"；`docs/DESIGN.md` §4.2 表格首行的风险描述改为"已加 mutex"。
   DoD：文档与代码一致。
 - [ ] **P0-7 合并、发布、部署**
-  PR 合并 → 构建 → 部署 44.3（OPERATIONS.md §1）→ `curl :19875/health`。
-  DoD：44.3 运行新二进制；现有 Gemini 流程冒烟一次无差异。
+  PR 合并 → `make build` → 把二进制替换到 44.3 的 `/root/Apps/hermes-browser/hermes-browser`（先备份旧文件）→ `ssh crossdesk 'systemctl restart hermes-browser'`（系统级单元，不是 user 单元；详见 OPERATIONS.md §1）。重启会让扩展进入 1–30 秒的重连窗口，避开 Gemini 写序列和 AWS 续期窗口执行。
+  DoD：44.3 上二进制的 sha256 与本地构建产物一致（OPERATIONS.md §2）；`/health` 返回 `extension_connected: true`；现有 Gemini 流程冒烟一次无差异。
 
 ### 11.2 P1 租约核心（`feat/lease-p1`）
 
 - [ ] **P1-1 配置段 `input_lease`**
-  `internal/config/config.go`：新增 `InputLeaseConfig{DefaultTTLSecs, MaxTTLSecs, MaxWaitSecs int; Mode string}` 挂到 `Config`；`DefaultConfig` 给 120 / 600 / 600 / `off`；`applyEnvOverrides` 支持 `HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`；`Load` 校验 `Mode ∈ {off, advisory, strict}`，非法值返回错误。
+  `internal/config/config.go`：新增 `InputLeaseConfig{DefaultTTLSecs, MaxTTLSecs, MaxWaitSecs int; Mode string}` 挂到 `Config`；`DefaultConfig` 给 120 / 600 / 30 / `off`（`max_wait_s` 默认 30 是不变量 I7 的落点）；`applyEnvOverrides` 支持 `HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`；`Load` 校验 `Mode ∈ {off, advisory, strict}`，非法值返回错误。
   DoD：`config_test.go` 覆盖默认值、环境变量、非法 mode。
 - [ ] **P1-2 `internal/lease` 状态机**
   新增 `internal/lease/lease.go`：`Lease{ID, Holder, Purpose, OwnerSession, AcquiredAt, ExpiresAt}`；`Manager` 持有 `mu`、当前租约、可注入的 `now func() time.Time`。
@@ -476,42 +520,43 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
   现状：`config.Load()` 内部的 `findConfigPath()` 直接调用 `flag.Parse()`，会把子命令 `lease` 当成位置参数并停止解析，其后的 `--holder` 等无法被 server 的 flag 集识别。拆出 `LoadFrom(path string) (*Config, error)`（不解析命令行）与 `ResolveConfigPath(explicit string) string`；`Load()` 保持原行为并改为调用它们。
   DoD：`config_test.go` 既有用例不变且通过；`hermes-browser -c x.yaml lease …` 与 `hermes-browser lease -c x.yaml …` 两种写法都可用（在 P1-8 验证）。
 - [ ] **P1-8 CLI `hermes-browser lease`**
-  新增 `internal/cli/lease.go`；`cmd/server/main.go` 在调用 `config.Load()` **之前**检查 `os.Args[1] == "lease"`，命中则交给 CLI 并用独立 `FlagSet` 解析（`-c/--config`、`--holder`、`--purpose`、`--ttl`、`--wait`、`--force`、`--json`，`--` 之后为要执行的命令）。
+  新增 `internal/cli/lease.go`；`cmd/server/main.go` 在调用 `config.Load()` **之前**检查 `os.Args[1] == "lease"`，命中则交给 CLI 并用独立 `FlagSet` 解析（`-c/--config`、`--holder`、`--purpose`、`--ttl`、`--wait`、`--lease-id`、`--force`、`--json`，`--` 之后为要执行的命令）。
   实现要点：
   - MCP 客户端用 `client.NewStreamableHttpClient`（已在依赖内，不新增）；地址由 `server.http.bind` 推导（`0.0.0.0` → `127.0.0.1`），token 用 `cfg.GetHTTPToken()`；每次调用 initialize → call → 关闭会话。`bind` 为空时报错"HTTP bind not configured"。
-  - 子命令：`status`、`acquire`、`exec`（续租或取得成功后执行命令，**不释放**）、`release`（`--force` 可释放任意租约）。
-  - 退出码：成功 0；被占 75（`EX_TEMPFAIL`）且不执行命令；`exec` 其他情况取命令自身的退出码。
+  - 子命令：`status`、`acquire`、`adopt`（把 MCP 取得的 `lease_id` 写入本地 token 文件，供混合流程使用，§3.2）、`exec`（续租或取得成功后执行命令，**不释放**）、`release`（`--force` 可释放任意租约）。
+  - `exec` 在命令运行期间每 TTL/3 自动续租一次，命令结束后停止；续租失败不杀正在运行的命令，但在其结束后向 stderr 报告。
+  - 退出码：成功 0；被占 75（`EX_TEMPFAIL`）且不执行命令；`exec` 其他情况取命令自身的退出码；`adopt` 的 `lease_id` 无效或持有者不符 → 1。
   - token 文件 `~/.hermes-browser/lease/<holder>.token`，0600；`holder` 只允许 `[A-Za-z0-9_-]`。
-  - 降级：调用返回 unknown tool → stderr 打 `WARN: input lease unavailable, proceeding without lease`，照常执行命令。
-  - CLI 必须与 server **同用户**运行（共享 `~/.hermes-browser` 下的配置与 token）；不同用户时用 `-c` 指向同一配置文件。
+  - 降级仅限两种情况：`-32602`（`tool '…' not found`，对端是旧二进制）和连接层不可达。此时 stderr 打 `WARN: input lease unavailable, proceeding without lease`，照常执行命令。鉴权失败（401/403）与其它错误**不降级**——那是配置问题，应当暴露，退出码非 0 非 75。
+  - 配置：44.3 上二进制不在 PATH，也没有 `~/.hermes-browser/config.yaml`，所以调用形式固定为全路径加 `-c`（§3.3）。CLI 与 server 须同用户运行；不同用户时用 `-c` 指向同一配置文件。
   DoD：`make build` 产出同一个二进制，`./hermes-browser lease --help` 可用，`./hermes-browser`（无参数）行为不变。
 - [ ] **P1-9 CLI 集成测试**
-  新增 `internal/cli/lease_test.go`，进程内起真实 MCP HTTP server：A `acquire` → B `exec --wait 0 -- touch marker` 退出 75 且 marker 不存在 → A `release` → B `exec` 成功且 marker 存在 → `release --force` 可释放他人租约 → `status --json` 字段齐全 → 对"返回 unknown tool"的桩降级执行 → P1-7 的两种 `-c` 写法。
+  新增 `internal/cli/lease_test.go`，进程内起真实 MCP HTTP server：A `acquire` → B `exec --wait 0 -- touch marker` 退出 75 且 marker 不存在 → A `release` → B `exec` 成功且 marker 存在 → `release --force` 可释放他人租约 → `status --json` 字段齐全 → `adopt`：用另一会话经 MCP 取得 `lease_id` 后 `adopt` 成功、随后的 `exec` 能续租，错误的 `lease_id` 退出 1 → `exec` 运行一条耗时超过一个 TTL 的命令，结束后 `status` 显示租约未过期 → 对"返回 `-32602`"的桩降级执行，对"返回 401"的桩不降级 → P1-7 的两种 `-c` 写法。
   DoD：全部通过（`-race`）。
 - [ ] **P1-10 文档同步**
   `docs/PRODUCT.md`：工具清单 19 → 23，配置参考与环境变量加 `input_lease`。
   `docs/DESIGN.md`：新增"前台租约"小节（状态机、两种鉴权、拒绝集合、与 lock 正交），ADR 增加 D9"租约做在 server 内而非锁文件 daemon"、D10"必须 TTL"。
   `docs/OPERATIONS.md`：§3 增加 `LEASE_HELD` / `LEASE_NOT_OWNER` 排障与 `lease release --force`；§5.2 的 B11 标记已落地。
   `README.md`：工具表与数量改为 23。
-  DoD：§8 中 P1 列的三项全部勾掉。
+  DoD：§8 中 P1 列的所有项全部完成。
 - [ ] **P1-11 合并、发布、部署与冒烟**
-  PR 合并 → 构建 → 部署 44.3。`/health` OK；`tools/list` 为 23；`hermes-browser lease status` 返回 `held=false`；现有 Gemini 头脑风暴跑一轮，`mode=off` 下与之前无差异。
+  PR 合并 → `make build` → 替换 44.3 的二进制（备份旧文件）→ `ssh crossdesk 'systemctl restart hermes-browser'`。在 44.3 上验证：`/health` OK；`tools/list` 为 23；`/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-browser/configs/deploy.yaml lease status` 返回 `held=false`（这一条同时证明 CLI 找得到配置和 token）；现有 Gemini 头脑风暴跑一轮，`mode=off` 下与之前无差异。
   DoD：以上四项在 44.3 上实测通过。
 
 ### 11.3 P1.5 驱动接入（`feat/lease-p1.5`）
 
-- [ ] **P1.5-1 核实 #2：hb 客户端会话生命周期**
-  读 tai-worker `~/.local/bin/sso-443-authorize.py` 的 `hb_client_from_config()` 与 `call()`：是否只 initialize 一次并复用 `Mcp-Session-Id`。是 → 走会话绑定；否 → 改用 `lease_id`。结论回填 §5.1。
-- [ ] **P1.5-2 核实 #1：续期提前量**
-  读 tai-worker `~/.hermes/scripts/sso-watch.sh` 的触发阈值。提前量 <45 分钟则调大并记录到 `aws-sso-vm-authorization` skill。
+- [x] **P1.5-1 核实 #2：hb 客户端会话生命周期**（评审时已完成）
+  结论：`hb_client_from_config()` 只 initialize 一次，`McpHttp` 之后复用 `Mcp-Session-Id`。走会话绑定，不需要 `lease_id`。已回填 §5.1。
+- [x] **P1.5-2 核实 #1：续期提前量**（评审时已完成）
+  结论：`sso-watch.sh` 原为反应式（距过期不足 2 分钟或已过期才触发；30 分钟一检，25 分钟防抖）。用户已决定并实施：阈值改为距过期 50 分钟即触发（§3.5），错过一次租约后旧 token 仍撑到下一轮。
 - [ ] **P1.5-3 改 `sso-443-authorize.py`**
-  在 `close_stale_aws_tabs()` 之前 `acquire`（`holder=aws-sso-auth`，`wait_s=180`）；工具不存在 → WARN 继续；等待超时 → 通知 + exit 1；主循环（L742）顶部每轮 `renew`，得到 `LEASE_NOT_OWNER` → `acquire(wait_s=30)` 重取，失败 → 中止并通知；`finally`（L1127）best-effort `release`。
-  DoD：`python3 -m py_compile` 通过；失败路径均会走到 release。
+  按 §5.1：`hb` 为 `None` 时跳过租约并记 WARN；在 `close_stale_aws_tabs()` 之前循环 `acquire`（`holder=aws-sso-auth`，`ttl_s=300`，每次 `wait_s=30`，最多 6 次）；仍未取得 → 通知 + exit 1；主循环（L742）顶部每轮 `renew`，得到 `LEASE_NOT_OWNER` → 重取一次，失败 → 中止并通知；`finally`（L1127）best-effort `release`。对 `-32602`（对端是旧 server）按降级处理。
+  DoD：`python3 -m py_compile` 通过；失败路径均会走到 release；单次 `hb_tool` 调用不超过 45 秒。
 - [ ] **P1.5-4 改 skill `gemini-brainstorm-443`**
-  写序列内每条 OS 级命令改为 `ssh crossdesk 'hermes-browser lease exec --holder gemini-brainstorm --purpose "BS-NNN" -- …'`；点完发送立即 `lease release`；轮询期间不持有；`exec` 退出 75 时轮询 `status`，持有者为 `aws-sso-auth` 时告知用户预计 ≤15 分钟。注明 P2 上线前 `switch_tab` / 截图的处理方式。
-  DoD：skill 在 44.3 上完整跑通一轮头脑风暴。
+  按 §5.2：写序列内每条 OS 级命令改为全路径加 `-c` 的 `lease exec --holder gemini-brainstorm --purpose "BS-NNN" -- …`；需要截图（`switch_tab`）的写序列走混合流程（MCP acquire → CLI `adopt` → `exec` → MCP release）；点完发送立即 release；轮询期间不持有；`exec` 退出 75 时轮询 `status`，持有者为 `aws-sso-auth` 时告知用户预计 ≤15 分钟。
+  DoD：skill 在 44.3 上完整跑通一轮头脑风暴（含一次带截图的写序列）。
 - [ ] **P1.5-5 44.3 端到端验证**
-  (a) `lease acquire --holder test-blocker` 占用 → 执行 auth 驱动的租约段，确认进入等待并在 180s 后通知退出；释放后可正常取得。
+  (a) CLI `acquire --holder test-blocker` 占用 → 执行 auth 驱动的租约段，日志显示每 30 秒重试、累计 180 秒后通知退出；释放后可正常取得。
   (b) 占用期间跑 Gemini 头脑风暴：读操作全部正常；写操作得到 75 并轮询；释放后写成功。
   (c) 下一次真实续期后，`~/.hermes/logs/sso-443-authorize-*.log` 中 acquire / renew / release 三条记录齐全。
   DoD：(a)(b) 当场通过；(c) 以真实窗口的日志为准，可后补勾选。
@@ -520,27 +565,30 @@ strict 只能约束经 server 的工具；OS 级输入（xdotool、crossdesk）�
 
 ### 11.4 P2 会话隔离与强制（`feat/lease-p2`）
 
-- [ ] **P2-1 tab 状态按会话化**
+- [ ] **P2-1 统一发送入口 `sendCmd`**
+  现状：`tools.go` 有 21 处 `s.hub.SendCommand(`，错误处理分散在 19 处；"收到 `TAB_CLOSED` 时清锁"没有现成落脚点。新增 `s.sendCmd(ctx, method, params, tabID)`（内部调 `hub.SendCommand`），把全部 21 处迁移过去；本任务**只搬运、不改行为**，单独提交、先于本阶段其余改动合并。
+  DoD：`grep -c "s\.hub\.SendCommand(" internal/mcp/tools.go` 为 0；`make test` 全绿且对外响应逐字节不变。
+- [ ] **P2-2 tab 状态按会话化**
   `lockedTabID` / `lastTabID` 改为 `map[string]int`，key 为 `sessionID(ctx)`；空会话统一用 `""` 作 key（保持旧客户端的全局行为）；`getActiveTabID(ctx, args)` 按会话解析，所有 handler 调用处传入 ctx。
   DoD：单客户端下行为不变；`lastTabID` 不再跨会话（B4 关闭）。
-- [ ] **P2-2 停止向扩展同步 lock；server 侧清锁**
-  删除 `tools.go` 中向扩展下发 `lock_tab`（L734）与 `unlock_tab`（L763）的调用；每条命令显式携带会话解析出的 tab_id。server 在收到 `TAB_CLOSED` / `TAB_NOT_FOUND` 时清除该会话的锁。`extension/` 不改动，其 `lock_tab` 命令在文档中标为 legacy。
+- [ ] **P2-3 停止向扩展同步 lock；server 侧清锁**
+  删除 `tools.go` 中向扩展下发 `lock_tab`（L734）与 `unlock_tab`（L763）的调用；每条命令显式携带会话解析出的 tab_id。在 `sendCmd` 里：响应为 `TAB_CLOSED` / `TAB_NOT_FOUND` 且该 tab 正是本会话锁定的 tab 时，清除该会话的锁（接管扩展原有的自动释放，background.js:432-439）。不带 `tab_id` 的 `lock_tab` 改由 server 用 `list_tabs` 的 active 项解析，不再借助扩展的 `lock_tab` 命令。`extension/` 不改动，其 `lock_tab` 命令在文档中标为 legacy。
   DoD：扩展不重载；锁定 tab 被关闭后该会话下一次操作不再指向失效 tab。
-- [ ] **P2-3 强制钩子与调用点**
-  新增 `checkFrontendLease(ctx) (warn string, err error)`，拒绝集合严格等于 §2.3 四项：`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`（可见性取 `list_tabs` 的 `active`）。`advisory` 追加 `Warning [LEASE_HELD]: …`；`strict` 返回 `Error [LEASE_HELD]: …`；调用方是持有者或租约系统不可用时直接放行。
+- [ ] **P2-4 强制钩子与调用点**
+  新增 `checkFrontendLease(ctx, toolName) (warn string, err error)`，拒绝集合严格等于 §2.3 四项：`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`（可见性取 `list_tabs` 的 `active`）。`advisory`：响应末尾追加 `Warning [LEASE_HELD]: …`，并写一行 `[input_lease]` 日志（工具名、调用会话、当前持有者）。`strict`：无人持有 → `Error [LEASE_REQUIRED]: acquire the input lease before <tool>`；他人持有 → `Error [LEASE_HELD]: …`；两种情况都不执行。调用方是持有者时直接放行。
   DoD：后台通道工具与 `lock_tab` / `unlock_tab` 在任何模式下都不经过此钩子。
-- [ ] **P2-4 隔离与强制模式测试**
-  用例：两客户端各自 lock 不同 tab，并发 `get_content` 各自命中自己的 tab；A 的未加锁 `navigate` 不影响 B 的 `lastTabID`；advisory 下非持有者 `switch_tab` 执行成功且带警告；strict 下同一调用被拒、持有者不受影响；strict 下后台通道工具与 `lock_tab` 永不被拒；空会话回退全局行为。
+- [ ] **P2-5 隔离与强制模式测试**
+  用例：两客户端各自 lock 不同 tab，并发 `get_content` 各自命中自己的 tab；A 的未加锁 `navigate` 不影响 B 的 `lastTabID`；advisory 下非持有者 `switch_tab` 执行成功、带警告且产生 `[input_lease]` 日志行；strict 下无人持有返回 `LEASE_REQUIRED`、他人持有返回 `LEASE_HELD`，持有者不受影响；strict 下后台通道工具与 `lock_tab` 永不被拒；空会话回退全局行为。
   DoD：`make test-race` 全绿；§7 的 P2 行逐条核对。
-- [ ] **P2-5 文档**
-  `docs/DESIGN.md` §3.1（lock 改 per-session、扩展 lock 标 legacy）、§3.4、§4.2 重写，增加拒绝集合与强制模式说明；`docs/OPERATIONS.md` §5.2 关闭 B2、B4、B12；`docs/PRODUCT.md` 补 `mode` 语义。
-- [ ] **P2-6 合并、部署，44.3 切 `advisory`**
-  部署后把 44.3 配置改为 `mode: advisory` 并重启；跑一轮 Gemini 头脑风暴与一次 auth 作为冒烟。
-- [ ] **P2-7 观察 ≥1 周**
-  每天统计 server 日志中的 `Warning [LEASE_HELD]`，逐条归因到已知驱动；出现未解释来源则先修驱动再继续观察。
+- [ ] **P2-6 文档**
+  `docs/DESIGN.md` §3.1（lock 改 per-session、扩展 lock 标 legacy）、§3.4、§4.2 重写，增加拒绝集合、`LEASE_REQUIRED` 与强制模式说明；`docs/OPERATIONS.md` §5.2 关闭 B2、B4、B12；`docs/PRODUCT.md` 补 `mode` 语义。
+- [ ] **P2-7 合并、部署，44.3 切 `advisory`**
+  替换二进制，把 44.3 的 `deploy.yaml` 改为 `mode: advisory`，然后 `systemctl restart hermes-browser`（一次重启完成）；跑一轮 Gemini 头脑风暴（含带截图的写序列）与一次 auth 作为冒烟。
+- [ ] **P2-8 观察 ≥1 周**
+  每天统计 server 日志中的 `[input_lease]` 行，逐条归因到已知驱动；出现未解释来源则先修驱动再继续观察。
   DoD：连续 7 天无未解释来源。
-- [ ] **P2-8 切 `strict` 与回归冒烟**
-  仅改配置为 `mode: strict` 并重启；用双客户端脚本回归 P2-4 的场景；回滚方式 = 改回 `advisory` 或 `off`。
+- [ ] **P2-9 切 `strict` 与回归冒烟**
+  仅改配置为 `mode: strict` 并重启；用双客户端脚本回归 P2-5 的场景，并在 44.3 上实测混合流程（CLI `adopt` 之后 MCP `switch_tab` 不被拒）；回滚方式 = 改回 `advisory` 或 `off`。
   DoD：44.3 上 strict 生效，两个驱动的正常流程均不受影响。
 
 ### 11.5 P3 可观测与收尾（按需）
