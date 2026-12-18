@@ -42,7 +42,7 @@ Chrome Extension (Manifest V3)
 
 | 位置 | 字段 | 谁写 | 生效范围 |
 |------|------|------|---------|
-| Go `internal/mcp/server.go` | `s.lockedTabID` | lock_tab / unlock_tab handler | 本进程所有 MCP 客户端的所有工具调用（getActiveTabID 第一步） |
+| Go `internal/mcp/server.go` | `s.lockedTabID`（经 mutex 访问器读写） | lock_tab / unlock_tab handler | 本进程所有 MCP 客户端的所有工具调用（getActiveTabID 第一步） |
 | JS `extension/background.js` | `lockedTabID` | lock_tab / unlock_tab 命令 + tab 关闭自动释放 | 所有经 WS 到达的命令（resolveLockedTab，background.js:304-318） |
 
 lock_tab 会同时写两处（tools.go:727-755）。语义要点：
@@ -78,14 +78,15 @@ lock_tab 会同时写两处（tools.go:727-755）。语义要点：
 ### 4.1 支持并发的部分
 
 - StreamableHTTPServer 天然接受多 MCP 客户端会话；每个 tool call 在独立 goroutine 执行。
+- tab 状态（`lockedTabID`/`lastTabID`）由 `mu sync.Mutex` 保护，handler 经访问器读写（见 §4.2）。
 - Hub.SendCommand 并发安全：每请求独立 uuid + capacity-1 channel，无全局串行队列（internal/ws/hub.go:45-84）。
 - 扩展 handleMessage 对每条 WS 消息异步处理，按 id 回路。
 
-### 4.2 全局可变状态（当前无隔离、Go 侧无 mutex）
+### 4.2 全局可变状态（当前无会话隔离；Go 侧 tab 状态已加 mutex）
 
 | 状态 | 位置 | 并发风险 |
 |------|------|---------|
-| `s.lockedTabID` / `s.lastTabID` | internal/mcp/server.go（普通 int 字段） | 多客户端同时读写存在数据竞争（Go race）；整个 mcp 包无 sync.Mutex |
+| `s.lockedTabID` / `s.lastTabID` | internal/mcp/server.go（mutex 保护的 int 字段） | 已加 mutex：全部经访问器 `lockedTab` / `setLockedTab` / `lastTab` / `setLastTab` / `withTabState` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`，PR #3 / #5，2026-12-18）。跨扩展往返的"检查 → 写入"仍不原子（既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
 | `lockedTabID` | extension background.js | 浏览器级单值：多客户端语义 = **后锁者赢**，且一方持锁会劫持另一方全部操作（实测：agent A 锁 Gemini 后，agent B 不带 tab_id 的 execute_js 会被 pin 到 Gemini tab） |
 
 结论：**多客户端可以同时接入、只读操作可并行；但 lock 是互斥资源，必须短持有**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥的正式方案（input lease）见 docs/PLAN-INPUT-LEASE.md——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。
