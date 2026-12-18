@@ -470,7 +470,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   现状：`.github/workflows/ci.yml` 的工作流名是 `release`，**只在 release 发布时触发**，而且只做构建、打包、上传，不跑任何测试。所以不能把测试加进这个文件——加了也只在发版时跑。新建 `.github/workflows/test.yml`（`on: push` 与 `pull_request`），内容为 `go vet ./...` + `go test -race ./...`，Go 版本沿用 release 工作流里钉死的 `1.27.3`（安全原因，见提交 956893a）。`Makefile` 增加 `test-race` 目标；现有 `lint`（`go vet`）不动。
   DoD：向任务分支（`todo/P0-1-test-workflow`）推送后 test workflow 运行并通过；本地 `make test-race` 通过。
 - [x] **P0-2 `Server` 状态加锁**
-  `internal/mcp/server.go`：`Server` 增加 `mu sync.Mutex`；`lockedTabID`、`lastTabID` 保持字段名，但只经访问器读写：`lockedTab()`、`setLockedTab(id)`、`lastTab()`、`setLastTab(id)`，以及一个把"检查+赋值"包进同一临界区的 `withTabState(func(locked, last int) (locked, last int))`。
+  `internal/mcp/server.go`：`Server` 增加 `mu sync.Mutex`；`lockedTabID`、`lastTabID` 保持字段名，但只经访问器读写：`lockedTab()`、`setLockedTab(id)`、`lastTab()`、`setLastTab(id)`，以及一个把"检查+赋值"包进同一临界区的 `withTabState(func(locked, last int) (int, int))`。
   DoD：`grep -n "\.lockedTabID\|\.lastTabID" internal/mcp/*.go` 只命中访问器内部的行。
 - [ ] **P0-3 替换裸访问**
   共 18 处：`server.go` L49、L50、L60、L61；`tools.go` L251、L253、L266、L286、L732、L734、L735、L749、L752、L759、L760、L774、L776、L796（以合并时实际行号为准）。`lock_tab`（L727）、`unlock_tab`（L758）、`new_tab`（L769）三个 handler 的"读—判断—写"必须在同一临界区。
