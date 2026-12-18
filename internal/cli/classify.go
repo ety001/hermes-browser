@@ -40,6 +40,21 @@ func (c failureClass) degraded() bool {
 	return c == classOldBinary || c == classUnreachable
 }
 
+// reason names the class for the line the CLI prints under the WARN
+// (§3.7): an operator must be able to tell an old server from an
+// unreachable one without re-running anything.
+func (c failureClass) reason() string {
+	switch c {
+	case classOldBinary:
+		return "the server predates the input_lease tools"
+	case classUnreachable:
+		return "server unreachable"
+	case classAuth:
+		return "authentication rejected"
+	}
+	return "unexpected error"
+}
+
 // degradedWarn is the exact stderr line §3.7 requires on the degraded path.
 const degradedWarn = "WARN: input lease unavailable, proceeding without lease"
 

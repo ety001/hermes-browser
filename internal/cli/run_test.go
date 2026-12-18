@@ -7,28 +7,44 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 // fakeSession scripts callTool replies per tool and records every call.
+// The records are mutex-guarded: exec's renewal goroutine calls the
+// session while the test goroutine reads the log.
 type fakeSession struct {
 	replies map[string]func(args map[string]any) (*toolReply, error)
-	calls   []fakeCall
-	closed  bool
+	// before, when set, runs at the start of every call with the
+	// caller's context; a test blocks on ctx.Done() here to prove a call
+	// is abandoned once exec's command has ended.
+	before func(ctx context.Context, tool string)
+
+	mu     sync.Mutex
+	calls  []fakeCall
+	closed bool
 }
 
 type fakeCall struct {
 	tool string
 	args map[string]any
+	ctx  context.Context
 }
 
-func (f *fakeSession) callTool(name string, args map[string]any) (*toolReply, error) {
-	f.calls = append(f.calls, fakeCall{tool: name, args: args})
+func (f *fakeSession) callTool(ctx context.Context, name string, args map[string]any) (*toolReply, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, fakeCall{tool: name, args: args, ctx: ctx})
+	f.mu.Unlock()
+	if f.before != nil {
+		f.before(ctx, name)
+	}
 	fn, ok := f.replies[name]
 	if !ok {
 		return nil, fmt.Errorf("fakeSession: unexpected tool %q", name)
@@ -36,9 +52,15 @@ func (f *fakeSession) callTool(name string, args map[string]any) (*toolReply, er
 	return fn(args)
 }
 
-func (f *fakeSession) Close() { f.closed = true }
+func (f *fakeSession) Close() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+}
 
 func (f *fakeSession) callsOf(tool string) []fakeCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []fakeCall
 	for _, c := range f.calls {
 		if c.tool == tool {
@@ -46,6 +68,12 @@ func (f *fakeSession) callsOf(tool string) []fakeCall {
 		}
 	}
 	return out
+}
+
+func (f *fakeSession) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
 }
 
 func jsonReply(text string) (*toolReply, error) {
@@ -113,7 +141,7 @@ func TestRunStatusJSONAndReadable(t *testing.T) {
 	if errOut.Len() != 0 {
 		t.Errorf("unexpected stderr: %q", errOut.String())
 	}
-	if !fs.closed {
+	if !fs.isClosed() {
 		t.Error("session was not closed")
 	}
 }
@@ -443,6 +471,20 @@ func runAsync(args []string) <-chan int {
 	return done
 }
 
+// awaitSignal waits for a signal on ch for up to five seconds. The fake
+// command runner uses it for every channel the renewal goroutine is
+// supposed to feed: an unbounded wait would hang the whole package (until
+// the test timeout) when the renewer is broken, instead of failing the
+// test crisply.
+func awaitSignal(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
 func TestRunExecAcquiresRunsAndRenews(t *testing.T) {
 	withTempHome(t)
 	sc := newExecScenario(t)
@@ -475,7 +517,9 @@ func TestRunExecAcquiresRunsAndRenews(t *testing.T) {
 		sc.runnerN++
 		sc.cmdLine = cmd
 		sc.runnerRan <- struct{}{}
-		<-allRenewed
+		if !awaitSignal(allRenewed) {
+			return 98, nil // the test never saw its renewals
+		}
 		return 0, nil
 	}
 	t.Cleanup(func() { execRunner = prev })
@@ -491,6 +535,8 @@ func TestRunExecAcquiresRunsAndRenews(t *testing.T) {
 		select {
 		case <-renews:
 		case <-time.After(5 * time.Second):
+			close(allRenewed) // let the abandoned command end
+			<-done
 			t.Fatalf("renewal %d never happened", i+1)
 		}
 	}
@@ -587,7 +633,9 @@ func TestRunExecRenewalFailureDoesNotKillCommand(t *testing.T) {
 	execRunner = func(cmd []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 		sc.runnerN++
 		sc.runnerRan <- struct{}{}
-		<-renewFailed
+		if !awaitSignal(renewFailed) {
+			return 98, nil // the failing renewal never happened
+		}
 		return 3, nil
 	}
 	t.Cleanup(func() { execRunner = prev })

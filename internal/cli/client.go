@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -55,10 +56,17 @@ func loadConfig(explicit string) (*config.Config, error) {
 }
 
 // session is the part of the MCP client the subcommands use. An interface
-// so unit tests can script the tool replies without a server; P1-9 adds
-// the real-server integration tests.
+// so unit tests can script the tool replies without a server.
+//
+// A nil error from callTool does NOT mean the tool succeeded: the lease
+// tools report failures as text with a nil Go error — inspect the returned
+// toolReply (replyJSON / replyHeld / replyNotOwner / replyToolErr). A
+// non-nil error is transport/protocol level; classify turns it into the
+// degradation decision. ctx bounds the HTTP request: canceling it aborts
+// a call that is no longer wanted (exec's renewal once the command has
+// ended).
 type session interface {
-	callTool(name string, args map[string]any) (*toolReply, error)
+	callTool(ctx context.Context, name string, args map[string]any) (*toolReply, error)
 	Close()
 }
 
@@ -68,22 +76,60 @@ type mcpSession struct {
 	c *mcpclient.Client
 }
 
+// defaultHTTPTimeoutSlack is added to the server's max_wait_s to bound
+// every request the CLI sends. A non-blocking acquire can wait up to
+// max_wait_s before answering; the slack is headroom above that so a
+// server-side block never looks like a client-side failure.
+const defaultHTTPTimeoutSlack = 60 * time.Second
+
+// httpTimeout is the per-request timeout of the CLI's HTTP client.
+var httpTimeout = func(cfg *config.Config) time.Duration {
+	return time.Duration(cfg.InputLease.MaxWaitSecs)*time.Second + defaultHTTPTimeoutSlack
+}
+
+// bearerTransport stamps the config's Bearer credential on EVERY request
+// the mcp-go transport sends: the POSTs for initialize, tool calls and
+// notifications, and the session-terminating DELETE that
+// StreamableHTTP.Close builds on its own. The transport's own
+// WithHTTPHeaders option does not reach that DELETE (mcp-go v0.53.0
+// assembles it with only the session and protocol headers), so a
+// credential supplied that way is missing exactly where it matters:
+// the server's auth middleware answers the bare DELETE with 401, mcp-go
+// never runs its session cleanup, and — this server configures no idle
+// session sweeper — the session stays registered for the life of the
+// process. One leaked session per CLI invocation, and `lease exec` is
+// invoked once per xdotool command. A RoundTripper sits below both code
+// paths, so nothing has to remember to add the header.
+type bearerTransport struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A copy: RoundTrippers must not modify the request they are given.
+	r := req.Clone(req.Context())
+	r.Header.Set("Authorization", "Bearer "+t.token)
+	return t.base.RoundTrip(r)
+}
+
 // dialSession opens and initializes one MCP session against the server the
 // config points at. Callers translate the error with classify (a refused
-// connection and an old binary degrade; auth failures do not).
+// connection and an old binary degrade; auth failures do not), and must
+// Close the session when done with it.
 func dialSession(cfg *config.Config) (*mcpSession, error) {
 	url, err := mcpURL(cfg.Server.HTTP.Bind)
 	if err != nil {
 		return nil, err
 	}
+	httpClient := &http.Client{
+		// A non-blocking acquire can wait up to the server's
+		// max_wait_s before answering; the headroom above that keeps a
+		// server-side block from looking like a client-side failure.
+		Timeout:   httpTimeout(cfg),
+		Transport: &bearerTransport{token: cfg.GetHTTPToken(), base: http.DefaultTransport},
+	}
 	c, err := mcpclient.NewStreamableHttpClient(url,
-		transport.WithHTTPHeaders(map[string]string{
-			"Authorization": "Bearer " + cfg.GetHTTPToken(),
-		}),
-		// A non-blocking acquire can wait up to the server's max_wait_s
-		// before answering; give every request headroom above that so a
-		// server-side block never looks like a client-side failure.
-		transport.WithHTTPTimeout(time.Duration(cfg.InputLease.MaxWaitSecs)*time.Second+60*time.Second),
+		transport.WithHTTPBasicClient(httpClient),
 	)
 	if err != nil {
 		return nil, err
@@ -105,24 +151,22 @@ func dialSession(cfg *config.Config) (*mcpSession, error) {
 	return &mcpSession{c: c}, nil
 }
 
-// Close ends the session (the transport deletes it server-side). An error
-// here is never actionable for the CLI — the calls already happened.
+// Close ends the session: the transport sends the terminating DELETE,
+// which carries the Bearer credential (bearerTransport) and so actually
+// reaches the server's session cleanup. An error here is never
+// actionable for the CLI — the calls already happened.
 func (s *mcpSession) Close() {
 	if s != nil && s.c != nil {
 		_ = s.c.Close()
 	}
 }
 
-// callTool invokes one tool and translates its reply. Lease tools report
-// failures as text with a nil Go error, so a nil error here does NOT mean
-// success — inspect the returned toolReply (replyJSON / replyHeld /
-// replyNotOwner / replyToolErr). A non-nil error is transport/protocol
-// level; classify turns it into the degradation decision.
-func (s *mcpSession) callTool(name string, args map[string]any) (*toolReply, error) {
+// callTool invokes one tool and translates its reply.
+func (s *mcpSession) callTool(ctx context.Context, name string, args map[string]any) (*toolReply, error) {
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = name
 	req.Params.Arguments = args
-	res, err := s.c.CallTool(context.Background(), req)
+	res, err := s.c.CallTool(ctx, req)
 	if err != nil {
 		return nil, err
 	}

@@ -6,6 +6,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -75,6 +76,10 @@ func runExec(lf *leaseFlags, stdout, stderr io.Writer) int {
 		// Lease system unavailable (§3.7): run the command without one.
 		return runCommandOnly(lf.cmd, stdout, stderr)
 	}
+	// The session lives as long as the command (the renewals use it) and
+	// is terminated afterwards — like every other subcommand's, with the
+	// Bearer credential on the terminating DELETE.
+	defer sess.Close()
 	return execWithSession(lf, sess, stdout, stderr)
 }
 
@@ -88,85 +93,168 @@ func runCommandOnly(cmd []string, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
+// leaseStep is the outcome of one lease call on exec's critical path
+// (before the command starts). Everything the CLI has to say about it
+// has been printed by the time the step is returned.
+type leaseStep int
+
+const (
+	// stepOK: the lease is held.
+	stepOK leaseStep = iota
+	// stepStale: LEASE_NOT_OWNER — the token is dead and will never work
+	// again; forget it.
+	stepStale
+	// stepHeld: LEASE_HELD — someone else holds the lease (exit 75).
+	stepHeld
+	// stepDegraded: the lease system is unavailable (§3.7, WARN printed)
+	// — proceed without a lease.
+	stepDegraded
+	// stepError: a hard error (printed) — exit 1.
+	stepError
+)
+
+// leaseCandidate is a token exec may renew with: the explicit --lease-id,
+// or the holder's saved token file.
+type leaseCandidate struct {
+	id       string
+	fromFile bool
+}
+
+// renewLease renews with one candidate token.
+func renewLease(lf *leaseFlags, sess session, cand leaseCandidate, stderr io.Writer) (expiresIn int, step leaseStep) {
+	reply, err := sess.callTool(context.Background(), "input_lease_renew", renewArgs(lf, cand.id))
+	if err != nil {
+		if leaseUnavailable(err, "input_lease_renew", stderr) {
+			return 0, stepDegraded
+		}
+		fmt.Fprintf(stderr, "lease: %v\n", err)
+		return 0, stepError
+	}
+	switch reply.kind {
+	case replyJSON:
+		var res renewResult
+		if err := decodeJSON(reply, &res); err != nil {
+			fmt.Fprintf(stderr, "lease: %v\n", err)
+			return 0, stepError
+		}
+		return res.ExpiresInS, stepOK
+	case replyNotOwner:
+		// Expired, released, taken over, or lost with a server
+		// restart: this token is dead; try the next candidate or a
+		// fresh acquire.
+		return 0, stepStale
+	default:
+		fmt.Fprintf(stderr, "lease: %s\n", reply.raw)
+		return 0, stepError
+	}
+}
+
+// acquireLease takes a fresh lease for the holder. On success it returns
+// the decoded result and the tool's raw text (for --json).
+func acquireLease(lf *leaseFlags, sess session, stderr io.Writer) (res acquireResult, raw string, step leaseStep) {
+	args := map[string]any{"holder": lf.holder}
+	if lf.purpose != "" {
+		args["purpose"] = lf.purpose
+	}
+	if lf.ttl > 0 {
+		args["ttl_s"] = float64(lf.ttl)
+	}
+	if lf.wait > 0 {
+		args["wait_s"] = float64(lf.wait)
+	}
+	reply, err := sess.callTool(context.Background(), "input_lease_acquire", args)
+	if err != nil {
+		if leaseUnavailable(err, "input_lease_acquire", stderr) {
+			return acquireResult{}, "", stepDegraded
+		}
+		fmt.Fprintf(stderr, "lease: %v\n", err)
+		return acquireResult{}, "", stepError
+	}
+	switch reply.kind {
+	case replyJSON:
+		var res acquireResult
+		if err := decodeJSON(reply, &res); err != nil {
+			fmt.Fprintf(stderr, "lease: %v\n", err)
+			return acquireResult{}, "", stepError
+		}
+		return res, reply.raw, stepOK
+	case replyHeld:
+		// The exact server text (holder/purpose/expires_in_s) goes to
+		// stderr verbatim; the agent decides what to do with it.
+		fmt.Fprintln(stderr, reply.raw)
+		return acquireResult{}, "", stepHeld
+	default:
+		fmt.Fprintf(stderr, "lease: %s\n", reply.raw)
+		return acquireResult{}, "", stepError
+	}
+}
+
 // execWithSession is exec's lease-holding path:
 //
-//  1. --lease-id or a saved token file → renew with it; success means we
-//     hold the lease. LEASE_NOT_OWNER (stale token — server restarted,
-//     lease re-taken) → delete the token file and fall through to acquire.
+//  1. --lease-id, then the holder's saved token file → renew with it;
+//     success means we hold the lease. LEASE_NOT_OWNER (stale token —
+//     server restarted, lease re-taken) → forget that token (a saved
+//     file is deleted; an explicit --lease-id is not the file's business)
+//     and try the next candidate, finally acquire.
 //  2. acquire (--wait defaults to 0): success → save token; LEASE_HELD →
 //     stderr gets the server's text verbatim, exit 75, the command is NOT
 //     run.
 //  3. Run the command with inherited stdio, renewing every ttl/3 (never
 //     below one second, re-read from each renew's expires_in_s). Renewal
 //     failures are collected and reported to stderr after the command ends;
-//     they never kill it. The lease is not released.
+//     they never kill it. LEASE_NOT_OWNER from a renewal is terminal —
+//     the token is dead for good — and renewals stop. The lease is not
+//     released.
+//
+// Whenever the lease system turns out to be unavailable (§3.7) the
+// command runs without a lease and its exit code is the answer.
 func execWithSession(lf *leaseFlags, sess session, stdout, stderr io.Writer) int {
-	token := ""
+	runDegraded := func() int { return runCommandOnly(lf.cmd, stdout, stderr) }
+
+	var candidates []leaseCandidate
 	if lf.leaseID != "" {
-		token = lf.leaseID
-	} else if saved, found, err := loadLeaseToken(lf.holder); err != nil {
+		candidates = append(candidates, leaseCandidate{id: lf.leaseID})
+	}
+	saved, found, err := loadLeaseToken(lf.holder)
+	if err != nil {
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
-	} else if found {
-		token = saved
+	}
+	if found && saved != lf.leaseID {
+		candidates = append(candidates, leaseCandidate{id: saved, fromFile: true})
 	}
 
-	var expiresIn int // remaining lifetime from the successful call
-	if token != "" {
-		reply, err := sess.callTool("input_lease_renew", renewArgs(lf, token))
-		if err != nil {
-			fmt.Fprintf(stderr, "lease: %v\n", err)
+	token := ""
+	expiresIn := 0
+	for _, cand := range candidates {
+		remaining, step := renewLease(lf, sess, cand, stderr)
+		switch step {
+		case stepOK:
+			token, expiresIn = cand.id, remaining
+		case stepStale:
+			if cand.fromFile {
+				_ = removeLeaseToken(lf.holder)
+			}
+		case stepDegraded:
+			return runDegraded()
+		default: // stepError (renew never answers LEASE_HELD)
 			return ExitErr
 		}
-		switch reply.kind {
-		case replyJSON:
-			var res renewResult
-			if err := decodeJSON(reply, &res); err != nil {
-				fmt.Fprintf(stderr, "lease: %v\n", err)
-				return ExitErr
-			}
-			expiresIn = res.ExpiresInS
-		case replyNotOwner:
-			// Token expired/released/server restarted: forget it and
-			// take a fresh lease instead.
-			_ = removeLeaseToken(lf.holder)
-			token = ""
-		default:
-			fmt.Fprintf(stderr, "lease: %s\n", reply.raw)
-			return ExitErr
+		if token != "" {
+			break
 		}
 	}
 
 	if token == "" {
-		args := map[string]any{"holder": lf.holder}
-		if lf.purpose != "" {
-			args["purpose"] = lf.purpose
-		}
-		if lf.ttl > 0 {
-			args["ttl_s"] = float64(lf.ttl)
-		}
-		if lf.wait > 0 {
-			args["wait_s"] = float64(lf.wait)
-		}
-		reply, err := sess.callTool("input_lease_acquire", args)
-		if err != nil {
-			fmt.Fprintf(stderr, "lease: %v\n", err)
-			return ExitErr
-		}
-		switch reply.kind {
-		case replyJSON:
-			var res acquireResult
-			if err := decodeJSON(reply, &res); err != nil {
-				fmt.Fprintf(stderr, "lease: %v\n", err)
-				return ExitErr
-			}
-			token = res.LeaseID
-			expiresIn = res.ExpiresInS
-		case replyHeld:
-			fmt.Fprintln(stderr, reply.raw)
+		acquired, _, step := acquireLease(lf, sess, stderr)
+		switch step {
+		case stepOK:
+			token, expiresIn = acquired.LeaseID, acquired.ExpiresInS
+		case stepDegraded:
+			return runDegraded()
+		case stepHeld:
 			return ExitLeaseHeld
 		default:
-			fmt.Fprintf(stderr, "lease: %s\n", reply.raw)
 			return ExitErr
 		}
 	}
@@ -182,8 +270,12 @@ func execWithSession(lf *leaseFlags, sess session, stdout, stderr io.Writer) int
 	// Renew in the background while the command runs. Stop when the
 	// command ends; failures never kill it, they are reported afterwards.
 	stop := make(chan struct{})
+	// renewCtx bounds the renewal calls: once the command has ended an
+	// in-flight renew is abandoned instead of delaying the exit code.
+	renewCtx, cancelRenews := context.WithCancel(context.Background())
+	defer cancelRenews()
 	var renewMu sync.Mutex
-	var renewFailures []string
+	var renewFailures []renewFailure
 	var wg sync.WaitGroup
 	wg.Add(1)
 	timer := renewAfter(renewInterval(expiresIn))
@@ -194,39 +286,78 @@ func execWithSession(lf *leaseFlags, sess session, stdout, stderr io.Writer) int
 			case <-stop:
 				return
 			case <-timer:
-				reply, err := sess.callTool("input_lease_renew", renewArgs(lf, token))
-				if err != nil {
-					renewMu.Lock()
-					renewFailures = append(renewFailures, "renew call failed: "+err.Error())
-					renewMu.Unlock()
-				} else if reply.kind == replyJSON {
-					var res renewResult
-					if err := decodeJSON(reply, &res); err == nil {
-						expiresIn = res.ExpiresInS // re-arms the next interval
-					}
-				} else {
-					renewMu.Lock()
-					renewFailures = append(renewFailures, reply.raw)
-					renewMu.Unlock()
-				}
-				timer = renewAfter(renewInterval(expiresIn))
 			}
+			reply, err := sess.callTool(renewCtx, "input_lease_renew", renewArgs(lf, token))
+			switch {
+			case err != nil:
+				if renewCtx.Err() != nil {
+					return // abandoned on purpose when the command ended
+				}
+				renewMu.Lock()
+				renewFailures = appendRenewFailure(renewFailures, "renew call failed: "+err.Error())
+				renewMu.Unlock()
+			case reply.kind == replyJSON:
+				var res renewResult
+				if err := decodeJSON(reply, &res); err != nil {
+					renewMu.Lock()
+					renewFailures = appendRenewFailure(renewFailures, err.Error())
+					renewMu.Unlock()
+				} else {
+					expiresIn = res.ExpiresInS // re-arms the next interval
+				}
+			case reply.kind == replyNotOwner:
+				// The token is dead for good (a new lease never reuses
+				// an old ID): retrying cannot bring it back.
+				renewMu.Lock()
+				renewFailures = appendRenewFailure(renewFailures, "lease no longer held, renewals stopped: "+reply.raw)
+				renewMu.Unlock()
+				return
+			default:
+				renewMu.Lock()
+				renewFailures = appendRenewFailure(renewFailures, reply.raw)
+				renewMu.Unlock()
+			}
+			timer = renewAfter(renewInterval(expiresIn))
 		}
 	}()
 
 	exitCode, runErr := execRunner(lf.cmd, os.Stdin, stdout, stderr)
 	close(stop)
+	cancelRenews()
 	wg.Wait()
+
 	renewMu.Lock()
 	failures := renewFailures
 	renewMu.Unlock()
 	for _, f := range failures {
-		fmt.Fprintf(stderr, "lease: WARN renewal failed: %s\n", f)
+		if f.count > 1 {
+			fmt.Fprintf(stderr, "lease: WARN renewal failed (%d×): %s\n", f.count, f.text)
+		} else {
+			fmt.Fprintf(stderr, "lease: WARN renewal failed: %s\n", f.text)
+		}
 	}
 	if exitCode == 127 && runErr != nil && !isExitError(runErr) {
 		fmt.Fprintf(stderr, "lease: %v\n", runErr)
 	}
 	return exitCode
+}
+
+// renewFailure is one distinct renewal problem and how often it repeated
+// consecutively, so a long command reports a persisting failure once
+// instead of once per interval.
+type renewFailure struct {
+	text  string
+	count int
+}
+
+// appendRenewFailure adds text, bumping the last entry when it is the
+// same problem again.
+func appendRenewFailure(failures []renewFailure, text string) []renewFailure {
+	if n := len(failures); n > 0 && failures[n-1].text == text {
+		failures[n-1].count++
+		return failures
+	}
+	return append(failures, renewFailure{text: text, count: 1})
 }
 
 // renewArgs builds the renew call arguments: the token authorizes, the

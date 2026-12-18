@@ -228,18 +228,19 @@ Subcommands:
       is verified with input_lease_status and must be the current lease's,
       held by H. Do not re-verify with renew — that would shorten the lease.
   exec --holder H [--purpose P] [--ttl S] [--wait S] [--lease-id ID] -- CMD…
-      Run CMD under the lease: renew with the saved token when possible,
-      otherwise acquire (wait defaults to 0). While CMD runs the lease is
-      renewed every third of its remaining TTL; renewal failures are
-      reported after CMD exits and never kill it. The lease is NOT released
-      when CMD ends; exit code is CMD's own (128+signal when signalled,
-      127 when CMD cannot be started).
+      Run CMD under the lease: renew with --lease-id, then with H's saved
+      token, when possible, otherwise acquire (wait defaults to 0). The
+      token that verified is saved as H's token file. While CMD runs the
+      lease is renewed every third of its remaining TTL (at least once a
+      second); renewal failures are reported after CMD exits and never kill
+      it. The lease is NOT released when CMD ends; exit code is CMD's own
+      (128+signal when signalled, 127 when CMD cannot be started).
   release [--holder H] [--lease-id ID] [--force]
       Release via the saved token. --force resolves the CURRENT holder via
       status and uses that holder's local token file — it only works when
       this user can read the holder's token (CLI and server same user); a
       session-bound lease with no local token cannot be force-released and
-      simply expires.
+      simply expires (the remaining seconds are printed, exit 1).
 
 Global flags:
   -c, --config PATH   the server's config.yaml (explicit paths must exist)

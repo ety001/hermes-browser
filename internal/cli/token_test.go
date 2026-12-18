@@ -108,3 +108,62 @@ func TestRemoveLeaseTokenIdempotent(t *testing.T) {
 		t.Fatal("token still present after removal")
 	}
 }
+
+// TestSaveLeaseTokenTightensExistingPermissions: 0600/0700 are
+// enforced, not merely requested at creation. A directory or file that
+// predates the write with wider bits — an older umask, a manual chmod —
+// ends up with the documented permissions.
+func TestSaveLeaseTokenTightensExistingPermissions(t *testing.T) {
+	home := withTempHome(t)
+	dir := filepath.Join(home, ".hermes-browser", "lease")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	path := filepath.Join(dir, "h.token")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// Explicit, so the setup does not depend on the umask.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatalf("chmod dir: %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod file: %v", err)
+	}
+
+	if _, err := saveLeaseToken("h", "new"); err != nil {
+		t.Fatalf("saveLeaseToken: %v", err)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("token file permissions after save = %v, %v; want 600", fi.Mode().Perm(), err)
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("lease dir permissions after save = %v, %v; want 700", fi.Mode().Perm(), err)
+	}
+	if got, ok, _ := loadLeaseToken("h"); !ok || got != "new" {
+		t.Errorf("token = %q, %v; want new", got, ok)
+	}
+}
+
+// TestSaveLeaseTokenLeavesNoTemporaryFiles: the write lands through a
+// temporary file and a rename; nothing but the token may remain.
+func TestSaveLeaseTokenLeavesNoTemporaryFiles(t *testing.T) {
+	home := withTempHome(t)
+	if _, err := saveLeaseToken("h", "first"); err != nil {
+		t.Fatalf("saveLeaseToken: %v", err)
+	}
+	if _, err := saveLeaseToken("h", "second"); err != nil {
+		t.Fatalf("saveLeaseToken: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(home, ".hermes-browser", "lease"))
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "h.token" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("lease dir = %q; want only h.token", names)
+	}
+}

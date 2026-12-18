@@ -1,10 +1,14 @@
 // Run implements `hermes-browser lease …` (P1-8). main.go calls it before
 // config.Load() and exits with the returned code. Every subcommand follows
 // §3.7: exactly two failure shapes degrade (old binary, unreachable
-// server), everything else is a hard error.
+// server), everything else is a hard error. The degradation verdict is
+// taken at every place a lease tool is called — opening the session only
+// proves the server is reachable, an old binary answers initialize like
+// any other and fails later, on the input_lease_* call itself.
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +59,7 @@ func openSession(lf *leaseFlags, stderr io.Writer) (session, bool, int) {
 	sess, err := dialSession(cfg)
 	if err != nil {
 		if classify(err, "initialize").degraded() {
-			fmt.Fprintln(stderr, degradedWarn)
+			reportDegraded(err, "initialize", stderr)
 			return nil, false, ExitOK
 		}
 		fmt.Fprintf(stderr, "lease: %v\n", err)
@@ -64,9 +68,29 @@ func openSession(lf *leaseFlags, stderr io.Writer) (session, bool, int) {
 	return sess, true, ExitOK
 }
 
-// openSessionFunc is the seam unit tests replace with a scripted session
-// (the real-server integration tests are P1-9).
+// openSessionFunc is the seam unit tests replace with a scripted session.
 var openSessionFunc = openSession
+
+// reportDegraded prints the §3.7 WARN line followed by the reason, so an
+// operator can tell an old server from an unreachable one.
+func reportDegraded(err error, tool string, stderr io.Writer) {
+	fmt.Fprintln(stderr, degradedWarn)
+	fmt.Fprintf(stderr, "lease: (%s: %v)\n", classify(err, tool).reason(), err)
+}
+
+// leaseUnavailable applies the degradation verdict (§3.7) to a failed
+// lease-tool call: when classify says the lease system is unavailable —
+// the old binary's -32602 "tool '…' not found", or the connection layer
+// down — it prints the WARN and reports true, and the caller proceeds
+// without a lease. Every other failure (reported by the caller) is a
+// hard error.
+func leaseUnavailable(err error, tool string, stderr io.Writer) bool {
+	if !classify(err, tool).degraded() {
+		return false
+	}
+	reportDegraded(err, tool, stderr)
+	return true
+}
 
 // runStatus prints input_lease_status: --json echoes the tool's raw
 // single-line JSON, the default renders it readably.
@@ -77,8 +101,11 @@ func runStatus(lf *leaseFlags, stdout, stderr io.Writer) int {
 	}
 	defer sess.Close()
 
-	reply, err := sess.callTool("input_lease_status", nil)
+	reply, err := sess.callTool(context.Background(), "input_lease_status", nil)
 	if err != nil {
+		if leaseUnavailable(err, "input_lease_status", stderr) {
+			return ExitOK
+		}
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
@@ -111,49 +138,30 @@ func runAcquire(lf *leaseFlags, stdout, stderr io.Writer) int {
 	}
 	defer sess.Close()
 
-	args := map[string]any{"holder": lf.holder}
-	if lf.purpose != "" {
-		args["purpose"] = lf.purpose
+	res, raw, step := acquireLease(lf, sess, stderr)
+	switch step {
+	case stepOK:
+	case stepHeld:
+		// acquireLease printed the server's text verbatim.
+		return ExitLeaseHeld
+	case stepDegraded:
+		// Nothing was acquired and nothing is written.
+		return ExitOK
+	default:
+		return ExitErr
 	}
-	if lf.ttl > 0 {
-		args["ttl_s"] = float64(lf.ttl)
-	}
-	if lf.wait > 0 {
-		args["wait_s"] = float64(lf.wait)
-	}
-	reply, err := sess.callTool("input_lease_acquire", args)
+	path, err := saveLeaseToken(lf.holder, res.LeaseID)
 	if err != nil {
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
-	switch reply.kind {
-	case replyJSON:
-		var res acquireResult
-		if err := decodeJSON(reply, &res); err != nil {
-			fmt.Fprintf(stderr, "lease: %v\n", err)
-			return ExitErr
-		}
-		path, err := saveLeaseToken(lf.holder, res.LeaseID)
-		if err != nil {
-			fmt.Fprintf(stderr, "lease: %v\n", err)
-			return ExitErr
-		}
-		if lf.jsonOut {
-			fmt.Fprintln(stdout, reply.raw)
-			return ExitOK
-		}
-		fmt.Fprintf(stdout, "lease_id: %s\nholder: %s\nexpires_in_s: %d\ntoken file: %s\n",
-			res.LeaseID, res.Holder, res.ExpiresInS, path)
+	if lf.jsonOut {
+		fmt.Fprintln(stdout, raw)
 		return ExitOK
-	case replyHeld:
-		// The exact server text (holder/purpose/expires_in_s) goes to
-		// stderr verbatim; the agent decides what to do with it.
-		fmt.Fprintln(stderr, reply.raw)
-		return ExitLeaseHeld
-	default:
-		fmt.Fprintf(stderr, "lease: %s\n", reply.raw)
-		return ExitErr
 	}
+	fmt.Fprintf(stdout, "lease_id: %s\nholder: %s\nexpires_in_s: %d\ntoken file: %s\n",
+		res.LeaseID, res.Holder, res.ExpiresInS, path)
+	return ExitOK
 }
 
 // runAdopt validates an MCP-acquired lease_id and registers it locally
@@ -166,9 +174,12 @@ func runAdopt(lf *leaseFlags, stdout, stderr io.Writer) int {
 	}
 	defer sess.Close()
 
-	reply, err := sess.callTool("input_lease_status",
+	reply, err := sess.callTool(context.Background(), "input_lease_status",
 		map[string]any{"lease_id": lf.leaseID})
 	if err != nil {
+		if leaseUnavailable(err, "input_lease_status", stderr) {
+			return ExitOK // nothing verified, nothing written
+		}
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
@@ -226,12 +237,27 @@ func runRelease(lf *leaseFlags, stdout, stderr io.Writer) int {
 	// unavailable there is nothing to release, whatever the local state.
 	token, fromFile, holder, err := releaseToken(lf)
 	if err != nil {
+		// No usable local token is a local problem — unless the lease
+		// system itself is unavailable, in which case there is no lease
+		// to release and the call succeeds like every other subcommand
+		// would. An old binary only reveals that on a lease tool call.
+		_, callErr := sess.callTool(context.Background(), "input_lease_status", nil)
+		if callErr != nil {
+			if leaseUnavailable(callErr, "input_lease_status", stderr) {
+				return ExitOK
+			}
+			fmt.Fprintf(stderr, "lease: %v\n", callErr)
+			return ExitErr
+		}
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
 
-	reply, err := sess.callTool("input_lease_release", map[string]any{"lease_id": token})
+	reply, err := sess.callTool(context.Background(), "input_lease_release", map[string]any{"lease_id": token})
 	if err != nil {
+		if leaseUnavailable(err, "input_lease_release", stderr) {
+			return ExitOK
+		}
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
@@ -289,6 +315,9 @@ func releaseToken(lf *leaseFlags) (token string, fromFile bool, holder string, e
 // runReleaseForce implements --force: resolve the current holder via
 // status, then release with that holder's LOCAL token file. Same-user
 // constraint, no server-side override (the orchestrator's decision).
+// Three outcomes: nothing held → nothing to do (0); held but no local
+// token (or a holder name that cannot have one) → explains when the
+// lease expires and exits 1; held with a local token → releases with it.
 func runReleaseForce(lf *leaseFlags, stdout, stderr io.Writer) int {
 	sess, ok, code := openSessionFunc(lf, stderr)
 	if !ok {
@@ -296,8 +325,11 @@ func runReleaseForce(lf *leaseFlags, stdout, stderr io.Writer) int {
 	}
 	defer sess.Close()
 
-	statusReply, err := sess.callTool("input_lease_status", nil)
+	statusReply, err := sess.callTool(context.Background(), "input_lease_status", nil)
 	if err != nil {
+		if leaseUnavailable(err, "input_lease_status", stderr) {
+			return ExitOK // no lease system, no lease to force-release
+		}
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
@@ -311,6 +343,10 @@ func runReleaseForce(lf *leaseFlags, stdout, stderr io.Writer) int {
 		return ExitErr
 	}
 	if !st.Held {
+		if lf.jsonOut {
+			fmt.Fprintln(stdout, statusReply.raw)
+			return ExitOK
+		}
 		fmt.Fprintln(stdout, "no lease is currently held; nothing to release")
 		return ExitOK
 	}
@@ -318,22 +354,25 @@ func runReleaseForce(lf *leaseFlags, stdout, stderr io.Writer) int {
 	// characters the token file rules forbid (registered via MCP with any
 	// string). Guard before touching the filesystem.
 	if !validHolder(st.Holder) {
-		fmt.Fprintf(stderr, "lease: current holder %q has no local token file (invalid holder name)\n", st.Holder)
+		fmt.Fprintf(stderr, "lease: 当前持有者 %q 名字不合法，没有本地 token 文件，无法强制释放，将在 %d 秒后过期\n", st.Holder, st.ExpiresInS)
 		return ExitErr
 	}
-	token, ok, err := loadLeaseToken(st.Holder)
+	token, found, err := loadLeaseToken(st.Holder)
 	if err != nil {
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
-	if !ok {
+	if !found {
 		// Session-bound lease (acquired over MCP, never adopted): there
 		// is nothing on this machine that can release it.
 		fmt.Fprintf(stderr, "lease: 该租约无本地 token，无法强制释放，将在 %d 秒后过期\n", st.ExpiresInS)
 		return ExitErr
 	}
-	reply, err := sess.callTool("input_lease_release", map[string]any{"lease_id": token})
+	reply, err := sess.callTool(context.Background(), "input_lease_release", map[string]any{"lease_id": token})
 	if err != nil {
+		if leaseUnavailable(err, "input_lease_release", stderr) {
+			return ExitOK
+		}
 		fmt.Fprintf(stderr, "lease: %v\n", err)
 		return ExitErr
 	}
@@ -343,9 +382,18 @@ func runReleaseForce(lf *leaseFlags, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "lease: %v\n", err)
 			return ExitErr
 		}
+		if lf.jsonOut {
+			fmt.Fprintln(stdout, reply.raw)
+			return ExitOK
+		}
 		fmt.Fprintf(stdout, "released holder %s via its local token\n", st.Holder)
 		return ExitOK
 	case replyNotOwner:
+		// The file's token is not the current lease (it went stale
+		// between the status read and now, or was already dead): it can
+		// never authorize anything again, so it goes — same hygiene as a
+		// plain release.
+		_ = removeLeaseToken(st.Holder)
 		fmt.Fprintf(stderr, "lease: %s\n", reply.raw)
 		return ExitErr
 	default:

@@ -2,7 +2,8 @@
 // lease_id a CLI acquire/adopt saved (§3.2), so later exec/release calls
 // can renew and release the lease by token from any process. Permissions
 // matter: the token authorizes foreground-input operations, so the file is
-// 0600 and the directory 0700.
+// 0600 and the directory 0700 — enforced on every write, not only hoped
+// for from the umask at creation.
 package cli
 
 import (
@@ -32,9 +33,13 @@ func leaseTokenPath(holder string) (string, error) {
 	return filepath.Join(dir, holder+".token"), nil
 }
 
-// saveLeaseToken writes the lease_id to the holder's token file, creating
-// the directory with 0700 and the file with 0600. An existing file keeps
-// its (already 0600) permissions; the write truncates.
+// saveLeaseToken writes the lease_id to the holder's token file: the
+// directory ends up 0700 and the file 0600 whether they are created now
+// or already existed (a pre-existing directory or file with wider
+// permissions is tightened — the token authorizes foreground input). The
+// write lands through a temporary file and a rename, so a concurrent
+// reader — another exec of the same holder — sees either the old token
+// or the new one, never a truncated file.
 func saveLeaseToken(holder, leaseID string) (string, error) {
 	dir, err := leaseTokenDir()
 	if err != nil {
@@ -43,11 +48,48 @@ func saveLeaseToken(holder, leaseID string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("creating lease token directory: %w", err)
 	}
+	if err := tighten(dir, 0o700); err != nil {
+		return "", err
+	}
 	path := filepath.Join(dir, holder+".token")
-	if err := os.WriteFile(path, []byte(leaseID), 0o600); err != nil {
+
+	// os.CreateTemp creates with 0600 regardless of the umask.
+	tmp, err := os.CreateTemp(dir, "."+holder+".-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("writing lease token file: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(leaseID); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return "", fmt.Errorf("writing lease token file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return "", fmt.Errorf("writing lease token file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
 		return "", fmt.Errorf("writing lease token file: %w", err)
 	}
 	return path, nil
+}
+
+// tighten makes sure path has exactly the permission bits want, and
+// changes them when it does not (a directory that predates this code, a
+// umask that added bits at creation, a manual chmod).
+func tighten(path string, want os.FileMode) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("checking permissions of %s: %w", path, err)
+	}
+	if fi.Mode().Perm() == want {
+		return nil
+	}
+	if err := os.Chmod(path, want); err != nil {
+		return fmt.Errorf("setting %s to %o: %w", path, want, err)
+	}
+	return nil
 }
 
 // loadLeaseToken reads the holder's saved lease_id. (false, nil) means
