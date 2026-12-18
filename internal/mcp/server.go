@@ -35,14 +35,6 @@ type Server struct {
 	mu          sync.Mutex
 	lastTabID   int // last tab created/opened by navigate or new_tab
 	lockedTabID int // when non-zero, ALL operations are confined to this tab
-
-	// leaseMu guards leaseTokenID (lease_tools.go): the ID the lease
-	// Manager most recently issued or accepted through this Server's own
-	// handlers, tracked so input_lease_status can answer owner_is_caller
-	// for a caller presenting a lease_id token (P1-8's adopt step) without
-	// exposing the bearer credential through the Manager's read API.
-	leaseMu      sync.Mutex
-	leaseTokenID string
 }
 
 // NewServer creates a new MCP Server instance, registering all tools.

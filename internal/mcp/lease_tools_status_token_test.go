@@ -14,7 +14,9 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -112,4 +114,90 @@ func TestInputLeaseStatusWithSessionlessLeaseToken(t *testing.T) {
 		leaseCall(t, s, ctxB, "input_lease_status", map[string]any{"lease_id": leaseID}), held+`true}`)
 	expectText(t, "status with the token without any session",
 		leaseCall(t, s, nil, "input_lease_status", map[string]any{"lease_id": leaseID}), held+`true}`)
+}
+
+// TestInputLeaseStatusConsistentUnderConcurrentHandover is the handler-level
+// counterpart of internal/lease's TestStatusForConsistentUnderConcurrentHandover:
+// the verdict input_lease_status returns must describe one lease, even
+// while the other handlers hand that lease back and forth. Alpha is always
+// session A's lease and beta always session B's, so for a caller in session
+// A "held by alpha" and "owner_is_caller" are the same fact; an answer that
+// reports one holder with the other holder's verdict means the snapshot and
+// the decision were not taken together. The correct handler cannot fail
+// this, however long it runs.
+func TestInputLeaseStatusConsistentUnderConcurrentHandover(t *testing.T) {
+	s, _ := frozenTestServer(t)
+	ctxA, ctxB := leaseSessionCtx(s, "A"), leaseSessionCtx(s, "B")
+	ctxCLI := context.Background() // a session-less caller: token only
+
+	res, err := leaseRaw(s, ctxA, "input_lease_acquire", map[string]any{"holder": "alpha"})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	text, err := leaseResultText(res)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	id := leaseIDOf(t, text)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		type owner struct {
+			ctx    context.Context
+			holder string
+		}
+		owners := []owner{{ctxB, "beta"}, {ctxA, "alpha"}}
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			res, err := leaseRaw(s, ctxCLI, "input_lease_release", map[string]any{"lease_id": id})
+			if err != nil {
+				return
+			}
+			if text, _ := leaseResultText(res); text != `{"released":true}` {
+				return
+			}
+			next := owners[i%2]
+			res, err = leaseRaw(s, next.ctx, "input_lease_acquire", map[string]any{"holder": next.holder})
+			if err != nil {
+				return
+			}
+			text, err := leaseResultText(res)
+			var got struct {
+				LeaseID string `json:"lease_id"`
+			}
+			if err != nil || json.Unmarshal([]byte(text), &got) != nil || got.LeaseID == "" {
+				return
+			}
+			id = got.LeaseID
+		}
+	}()
+
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for reads := 0; time.Now().Before(deadline); reads++ {
+		text := leaseCall(t, s, ctxA, "input_lease_status", nil)
+		var st struct {
+			Held          bool   `json:"held"`
+			Holder        string `json:"holder"`
+			OwnerIsCaller bool   `json:"owner_is_caller"`
+		}
+		if err := json.Unmarshal([]byte(text), &st); err != nil {
+			t.Fatalf("status text is not JSON: %v (%q)", err, text)
+		}
+		if st.Held && st.Holder != "alpha" && st.Holder != "beta" {
+			t.Fatalf("status reports an unknown holder: %q", text)
+		}
+		if st.OwnerIsCaller != (st.Held && st.Holder == "alpha") {
+			t.Fatalf("torn status after %d reads: %q — holder %q does not go with owner_is_caller=%v", reads, text, st.Holder, st.OwnerIsCaller)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	leaseCall(t, s, ctxCLI, "input_lease_release", map[string]any{"lease_id": id})
 }

@@ -73,9 +73,11 @@ type Lease struct {
 }
 
 // Status is the public view of the lease that any caller may request
-// (R5). OwnerIsCaller is decided by session identity only, because
-// Status carries no lease_id: a session-less caller therefore always
-// sees owner_is_caller=false, even when it holds the lease by token.
+// (R5). OwnerIsCaller is decided by the single authorization gate
+// isOwner: by session identity when the caller presents no lease_id, by
+// the bearer token when it does (StatusFor) — a presented token is
+// authoritative, exactly as for Renew and Release. Status itself never
+// carries the token.
 type Status struct {
 	Held          bool
 	Holder        string
@@ -352,8 +354,33 @@ func (m *Manager) Release(leaseID, session string) error {
 }
 
 // Status reports the current lease to any caller (R5). Without a
-// holder it returns the zero Status.
+// holder it returns the zero Status. It is StatusFor with no token:
+// owner_is_caller is decided by session identity alone.
 func (m *Manager) Status(callerSession string) Status {
+	return m.StatusFor("", callerSession)
+}
+
+// StatusFor is the read-only query behind input_lease_status: the
+// current lease as any caller may see it, with OwnerIsCaller decided for
+// the caller that presents leaseID and/or callerSession. The decision
+// goes through the single authorization gate (R4) exactly like Renew
+// and Release — a non-empty leaseID is a bearer token and is
+// authoritative (the session identity is then ignored, and a wrong
+// token answers false even for the owning session); an empty one falls
+// back to session identity.
+//
+// The snapshot and the ownership decision are taken in one critical
+// section, so the answer describes precisely the lease the other fields
+// describe: a lease that was released, expired or handed over no longer
+// verifies the instant that happens, and a freshly installed one
+// verifies from its first moment. Deciding on state read elsewhere — a
+// copy of the token kept by a caller — would reopen both windows.
+//
+// Like Status it never blocks, never mutates anything beyond the lazy
+// expiry every entry point performs, and never reveals the token: the
+// caller only learns whether the token it already holds is the current
+// one.
+func (m *Manager) StatusFor(leaseID, callerSession string) Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.expireLocked()
@@ -369,7 +396,7 @@ func (m *Manager) Status(callerSession string) Status {
 		AcquiredAt:    m.lease.AcquiredAt,
 		ExpiresAt:     m.lease.ExpiresAt,
 		ExpiresInSecs: secsUntil(now, m.lease.ExpiresAt),
-		OwnerIsCaller: isOwner(m.lease, "", callerSession),
+		OwnerIsCaller: isOwner(m.lease, leaseID, callerSession),
 	}
 }
 

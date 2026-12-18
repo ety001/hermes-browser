@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +21,10 @@ import (
 // handlers below only translate between tool arguments/results and the
 // Manager API, and resolve the caller identity through sessionID(ctx)
 // (§3.2): a non-empty lease_id argument is a bearer token and wins,
-// otherwise the MCP session identity is used.
+// otherwise the MCP session identity is used. The Manager is the only
+// place that knows the current lease's token: status asks it (StatusFor)
+// whether a presented lease_id is the current one and never keeps a copy
+// of the token itself.
 //
 // mcp-go does not validate arguments against the tool schema (that is
 // opt-in and off here), so every argument is checked by the handler: a
@@ -106,6 +108,10 @@ type leaseStatusResult struct {
 
 // Handler implementations ----------------------------------------------------
 
+// The three mutating tools hand the caller's lease_id and session to the
+// Manager and render its answer; status is a read (StatusFor) that
+// decides owner_is_caller through the same authorization gate.
+
 func (s *Server) handleInputLeaseAcquire(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
 
@@ -136,7 +142,6 @@ func (s *Server) handleInputLeaseAcquire(ctx context.Context, req mcplib.CallToo
 	if err != nil {
 		return leaseToolResultError(err), nil
 	}
-	s.recordLeaseToken(l.ID)
 	return mcplib.NewToolResultText(leaseToolJSON(leaseAcquireResult{
 		LeaseID:    l.ID,
 		Holder:     l.Holder,
@@ -160,7 +165,6 @@ func (s *Server) handleInputLeaseRenew(ctx context.Context, req mcplib.CallToolR
 	if err != nil {
 		return leaseToolResultError(err), nil
 	}
-	s.recordLeaseToken(l.ID)
 	return mcplib.NewToolResultText(leaseToolJSON(leaseRenewResult{
 		ExpiresInS: s.leaseSecsUntil(l.ExpiresAt),
 	})), nil
@@ -175,7 +179,6 @@ func (s *Server) handleInputLeaseRelease(ctx context.Context, req mcplib.CallToo
 	if err := s.leases.Release(leaseID, sessionID(ctx)); err != nil {
 		return leaseToolResultError(err), nil
 	}
-	s.recordLeaseToken("")
 	return mcplib.NewToolResultText(leaseToolJSON(leaseReleaseResult{Released: true})), nil
 }
 
@@ -185,23 +188,17 @@ func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallTool
 		return leaseToolErr(err)
 	}
 
-	st := s.leases.Status(sessionID(ctx))
-
 	// owner_is_caller follows the Manager's single authorization gate
 	// (isOwner, internal/lease): a presented lease_id is a bearer token
 	// and is authoritative — with one given, the session identity is
 	// ignored entirely and the answer is "is this the current lease's
-	// token"; without one, the session identity decides. Status() itself
-	// only compares sessions (it deliberately does not carry the token),
-	// so the token branch checks against the ID this Server last saw a
-	// handler successfully install (recordLeaseToken), gated on Held so
-	// an expired or released lease answers false even though the shadow
-	// may not have been cleared by a handler yet (lazy expiry produces no
-	// handler call).
-	ownerIsCaller := st.OwnerIsCaller
-	if leaseID != "" {
-		ownerIsCaller = st.Held && s.leaseTokenMatches(leaseID)
-	}
+	// token"; without one, the session identity decides. StatusFor
+	// takes that decision in the same critical section as the snapshot
+	// it reports, so the two can never disagree (no shadow copy of the
+	// current token on this Server: that would trail the Manager by
+	// the window between a mutation and its recording, and would miss
+	// lazy expiries altogether).
+	st := s.leases.StatusFor(leaseID, sessionID(ctx))
 
 	// A free lease comes back as the zero Status (lease.Manager.Status),
 	// so its zero AcquiredAt renders as "".
@@ -215,48 +212,8 @@ func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallTool
 		Purpose:       st.Purpose,
 		AcquiredAt:    acquiredAt,
 		ExpiresInS:    st.ExpiresInSecs,
-		OwnerIsCaller: ownerIsCaller,
+		OwnerIsCaller: st.OwnerIsCaller,
 	})), nil
-}
-
-// Lease-token tracking (for input_lease_status's lease_id parameter) -------
-//
-// The Manager deliberately never exposes the current lease's token through
-// its read API: Status is readable by any caller, and the lease ID is a
-// bearer credential. input_lease_status's lease_id parameter (P1-8) still
-// needs the "is this the current lease" answer for adopt, and
-// internal/lease is finalized and must not grow a query method — so the
-// Server tracks it at the only place lease mutations happen: its own tool
-// handlers. Every successful Acquire/Renew installs the resulting ID, every
-// successful Release clears it.
-//
-// Invariant: all lease state changes flow through these handlers (the
-// Manager is reachable only via Server.leases, referenced nowhere else).
-// The recorded value can trail the Manager by the microseconds between a
-// handler's Manager call returning and its recording call; a status read in
-// that window can see the previous lease's token. The Held gate keeps a
-// released/expired lease from ever answering true for long, and status is a
-// read-only convenience check, so the window is acceptable — a caller that
-// acts on the answer (renew/release) is still authenticated by the Manager
-// itself.
-
-// recordLeaseToken remembers the lease ID a successful mutation installed
-// (or clears the record on release).
-func (s *Server) recordLeaseToken(id string) {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	s.leaseTokenID = id
-}
-
-// leaseTokenMatches reports whether id is the token of the lease the
-// handlers currently see. Constant-time compare, mirroring the Manager's
-// isOwner: status is read-only, but the answer still must not become a
-// timing oracle for the bearer token.
-func (s *Server) leaseTokenMatches(id string) bool {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	return s.leaseTokenID != "" &&
-		subtle.ConstantTimeCompare([]byte(id), []byte(s.leaseTokenID)) == 1
 }
 
 // Argument helpers ------------------------------------------------------------
