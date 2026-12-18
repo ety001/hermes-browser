@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"sync"
+	"time"
 
 	"github.com/ety001/hermes-browser/internal/config"
+	"github.com/ety001/hermes-browser/internal/lease"
 	"github.com/ety001/hermes-browser/internal/ws"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -13,6 +15,11 @@ type Server struct {
 	cfg  *config.Config
 	hub  *ws.Hub
 	mcpS *server.MCPServer
+
+	// leases serializes foreground input between drivers
+	// (docs/PLAN-INPUT-LEASE.md §3.1). It is pure server-side state:
+	// the input_lease_* tools (lease_tools.go) never touch the extension.
+	leases *lease.Manager
 
 	// mu guards the tab-tracking state below. MCP handlers run
 	// concurrently (one goroutine per tool call) and share these fields,
@@ -28,6 +35,16 @@ func NewServer(cfg *config.Config, hub *ws.Hub) *Server {
 	s := &Server{
 		cfg: cfg,
 		hub: hub,
+		// Now / NewTimer stay nil: NewManager falls back to the real
+		// clock and time.NewTimer. The configured seconds become
+		// durations; NewManager normalizes non-positive values to its
+		// package defaults, matching the config layer's positivity
+		// requirement (P1-1).
+		leases: lease.NewManager(lease.Options{
+			DefaultTTL: time.Duration(cfg.InputLease.DefaultTTLSecs) * time.Second,
+			MaxTTL:     time.Duration(cfg.InputLease.MaxTTLSecs) * time.Second,
+			MaxWait:    time.Duration(cfg.InputLease.MaxWaitSecs) * time.Second,
+		}),
 	}
 
 	s.mcpS = server.NewMCPServer(
@@ -188,4 +205,11 @@ func (s *Server) registerTools() {
 	s.mcpS.AddTool(selectOptionTool, s.handleSelectOption)
 	s.mcpS.AddTool(lockTabTool, s.handleLockTab)
 	s.mcpS.AddTool(unlockTabTool, s.handleUnlockTab)
+
+	// Input-lease tools (lease_tools.go): pure server-side state, no
+	// WebSocket round trips, usable while the extension is disconnected.
+	s.mcpS.AddTool(inputLeaseAcquireTool, s.handleInputLeaseAcquire)
+	s.mcpS.AddTool(inputLeaseRenewTool, s.handleInputLeaseRenew)
+	s.mcpS.AddTool(inputLeaseReleaseTool, s.handleInputLeaseRelease)
+	s.mcpS.AddTool(inputLeaseStatusTool, s.handleInputLeaseStatus)
 }

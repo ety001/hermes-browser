@@ -1,0 +1,209 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/ety001/hermes-browser/internal/lease"
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+)
+
+// Input-lease tools (docs/PLAN-INPUT-LEASE.md §3.3).
+//
+// These four tools are pure server-side state: they never send a WebSocket
+// command to the extension, so they keep working while the extension is
+// disconnected (P1-4 DoD). The lease itself lives in internal/lease; the
+// handlers below only translate between tool arguments/results and the
+// Manager API, and resolve the caller identity through sessionID(ctx)
+// (§3.2): a non-empty lease_id argument is a bearer token and wins,
+// otherwise the MCP session identity is used.
+
+var inputLeaseAcquireTool = mcplib.NewTool("input_lease_acquire",
+	mcplib.WithDescription("Acquire the exclusive foreground-input lease: the right to drive the keyboard, mouse and visible tabs (switch_tab, new_tab, unlocked navigate, OS-level typing like xdotool, screenshots that need the visible tab). Read-only and background tools (get_content, click, type, execute_js, get_field_state, list_tabs, ...) are NOT affected — do not acquire for those. You MUST release the lease with input_lease_release as soon as your input sequence ends; it also expires on its own after ttl_s. If someone else holds it, the call blocks up to wait_s (clamped by the server's max_wait_s, 30s by default) and then fails with LEASE_HELD including the current holder — wait longer by looping calls yourself instead of raising wait_s. Save the lease_id from the response: it authorizes input_lease_renew / input_lease_release from any session."),
+	mcplib.WithString("holder",
+		mcplib.Description("Human-readable name of whoever drives the foreground (e.g. aws-sso-auth, gemini-brainstorm)"),
+		mcplib.Required(),
+	),
+	mcplib.WithString("purpose",
+		mcplib.Description("What the lease is for; shown to other agents in status and LEASE_HELD errors"),
+	),
+	mcplib.WithNumber("ttl_s",
+		mcplib.Description("Lease duration in seconds; omitted or 0 uses the configured default (120s), clamped to the server's max (600s)"),
+	),
+	mcplib.WithNumber("wait_s",
+		mcplib.Description("Seconds to block waiting for a free lease; 0 fails immediately with LEASE_HELD. Single-call cap is max_wait_s (30s by default) — loop instead for longer waits"),
+	),
+)
+
+var inputLeaseRenewTool = mcplib.NewTool("input_lease_renew",
+	mcplib.WithDescription("Extend the foreground-input lease you hold: its expiry moves to now+ttl_s (omitted or 0 = configured default TTL, clamped to the server's max). Pass the lease_id returned by input_lease_acquire when calling from a session other than the one that acquired it (token auth); otherwise your MCP session authorizes the call. Fails with LEASE_NOT_OWNER when the lease expired, was released or was taken by someone else — re-acquire then."),
+	mcplib.WithNumber("ttl_s",
+		mcplib.Description("New lease duration in seconds; omitted or 0 uses the configured default"),
+	),
+	mcplib.WithString("lease_id",
+		mcplib.Description("Token from input_lease_acquire; required only when renewing from a different session than the acquirer's"),
+	),
+)
+
+var inputLeaseReleaseTool = mcplib.NewTool("input_lease_release",
+	mcplib.WithDescription("Release the foreground-input lease when your input sequence is done — always do this; other agents are blocked while you hold it. Pass the lease_id returned by input_lease_acquire when calling from a session other than the one that acquired it (token auth); otherwise your MCP session authorizes the call. Fails with LEASE_NOT_OWNER when you are not the holder."),
+	mcplib.WithString("lease_id",
+		mcplib.Description("Token from input_lease_acquire; required only when releasing from a different session than the acquirer's"),
+	),
+)
+
+var inputLeaseStatusTool = mcplib.NewTool("input_lease_status",
+	mcplib.WithDescription("Report who currently holds the foreground-input lease: held flag, holder, purpose, acquired_at (RFC3339, empty when free), expires_in_s and owner_is_caller (true only when the calling MCP session owns the lease — a lease held by token from another session shows false). Never blocks. Use it to decide whether to wait for input_lease_acquire or coordinate with the holder. Read tools never need the lease, so a held lease does not affect read-only work."),
+)
+
+// Result shapes: field names AND order follow §3.3 exactly; Go marshals
+// struct fields in declaration order, so these declarations are the wire
+// format. Success responses are single-line JSON text.
+type leaseAcquireResult struct {
+	LeaseID    string `json:"lease_id"`
+	Holder     string `json:"holder"`
+	ExpiresInS int    `json:"expires_in_s"`
+}
+
+type leaseRenewResult struct {
+	ExpiresInS int `json:"expires_in_s"`
+}
+
+type leaseReleaseResult struct {
+	Released bool `json:"released"`
+}
+
+type leaseStatusResult struct {
+	Held          bool   `json:"held"`
+	Holder        string `json:"holder"`
+	Purpose       string `json:"purpose"`
+	AcquiredAt    string `json:"acquired_at"` // RFC3339, empty when free
+	ExpiresInS    int    `json:"expires_in_s"`
+	OwnerIsCaller bool   `json:"owner_is_caller"`
+}
+
+// Handler implementations ----------------------------------------------------
+
+func (s *Server) handleInputLeaseAcquire(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	args := req.GetArguments()
+
+	holder, _ := args["holder"].(string)
+	purpose, _ := args["purpose"].(string)
+	var ttlSecs, waitSecs int
+	if v, ok := args["ttl_s"].(float64); ok {
+		ttlSecs = int(v)
+	}
+	if v, ok := args["wait_s"].(float64); ok {
+		waitSecs = int(v)
+	}
+
+	l, err := s.leases.Acquire(ctx, holder, purpose, sessionID(ctx), ttlSecs, waitSecs)
+	if err != nil {
+		return leaseToolResultError(err), nil
+	}
+	return mcplib.NewToolResultText(leaseToolJSON(leaseAcquireResult{
+		LeaseID:    l.ID,
+		Holder:     l.Holder,
+		ExpiresInS: leaseSecsUntil(l.ExpiresAt),
+	})), nil
+}
+
+func (s *Server) handleInputLeaseRenew(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	args := req.GetArguments()
+
+	var ttlSecs int
+	if v, ok := args["ttl_s"].(float64); ok {
+		ttlSecs = int(v)
+	}
+	leaseID, _ := args["lease_id"].(string)
+
+	l, err := s.leases.Renew(ctx, leaseID, sessionID(ctx), ttlSecs)
+	if err != nil {
+		return leaseToolResultError(err), nil
+	}
+	return mcplib.NewToolResultText(leaseToolJSON(leaseRenewResult{
+		ExpiresInS: leaseSecsUntil(l.ExpiresAt),
+	})), nil
+}
+
+func (s *Server) handleInputLeaseRelease(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	leaseID, _ := req.GetArguments()["lease_id"].(string)
+
+	if err := s.leases.Release(leaseID, sessionID(ctx)); err != nil {
+		return leaseToolResultError(err), nil
+	}
+	return mcplib.NewToolResultText(leaseToolJSON(leaseReleaseResult{Released: true})), nil
+}
+
+func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+	st := s.leases.Status(sessionID(ctx))
+
+	acquiredAt := ""
+	if st.Held && !st.AcquiredAt.IsZero() {
+		acquiredAt = st.AcquiredAt.Format(time.RFC3339)
+	}
+	return mcplib.NewToolResultText(leaseToolJSON(leaseStatusResult{
+		Held:          st.Held,
+		Holder:        st.Holder,
+		Purpose:       st.Purpose,
+		AcquiredAt:    acquiredAt,
+		ExpiresInS:    st.ExpiresInSecs,
+		OwnerIsCaller: st.OwnerIsCaller,
+	})), nil
+}
+
+// Helpers ---------------------------------------------------------------------
+
+// leaseToolResultError maps an internal/lease error to the tool-text error
+// conventions (§3.3): LEASE_HELD carries the current holder's registration
+// info, LEASE_NOT_OWNER the reason (current holder, or that no lease is
+// held), anything else the plain error text. Like every tool in this
+// package it returns text with a nil Go error.
+func leaseToolResultError(err error) *mcplib.CallToolResult {
+	var he *lease.HeldError
+	if errors.As(err, &he) {
+		return mcplib.NewToolResultText(fmt.Sprintf(
+			"Error [LEASE_HELD]: holder=%s purpose=%s expires_in_s=%d",
+			he.Holder, he.Purpose, he.ExpiresInSecs))
+	}
+	if errors.Is(err, lease.ErrNotOwner) {
+		// Drop the "lease not owned by caller: " base the lease package
+		// prepends: §3.3 wants "Error [LEASE_NOT_OWNER]: <reason>", where
+		// the reason names the current holder or that no lease is held.
+		// TrimPrefix is a no-op if the text ever changes shape.
+		reason := strings.TrimPrefix(err.Error(), lease.ErrNotOwner.Error()+": ")
+		return mcplib.NewToolResultText(fmt.Sprintf("Error [LEASE_NOT_OWNER]: %s", reason))
+	}
+	return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err))
+}
+
+// leaseToolJSON marshals one of the result structs above to the single-line
+// JSON the lease tools return. These structs only hold plain values, so a
+// marshal error is impossible in practice; it is still reported as tool
+// text rather than a Go error, like every other failure here.
+func leaseToolJSON(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("Error: %v", err)
+	}
+	return string(data)
+}
+
+// leaseSecsUntil converts an absolute expiry into whole remaining seconds,
+// rounded up and floored at 0 — the same rounding internal/lease uses for
+// its ExpiresInSecs, so every expires_in_s these tools report agrees.
+func leaseSecsUntil(until time.Time) int {
+	d := time.Until(until)
+	if d <= 0 {
+		return 0
+	}
+	secs := int(d / time.Second)
+	if d%time.Second != 0 {
+		secs++
+	}
+	return secs
+}
