@@ -3,6 +3,7 @@ package lease
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -299,5 +300,251 @@ func TestAcquireWaitContextCancelStopsTimer(t *testing.T) {
 	clock.assertNoArmedTimers(t)
 	if got := clock.stopped(); got != 1 {
 		t.Fatalf("%d timer(s) were stopped, want 1", got)
+	}
+}
+
+// TestAcquireReturnsCopy: the Lease handed out by every path is a
+// copy; writing through it must not reach the Manager's state.
+func TestAcquireReturnsCopy(t *testing.T) {
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+	ctx := context.Background()
+
+	l, err := m.Acquire(ctx, "alpha", "run", "sess-a", 0, 0)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	id := l.ID
+	l.Holder, l.ID, l.OwnerSession, l.ExpiresAt = "forged", "forged", "evil", l.AcquiredAt.Add(-time.Hour)
+
+	want := Status{Held: true, Holder: "alpha", Purpose: "run", OwnerIsCaller: true, ExpiresInSecs: 120}
+	if st := m.Status("sess-a"); st.Holder != want.Holder || st.OwnerIsCaller != want.OwnerIsCaller || st.ExpiresInSecs != want.ExpiresInSecs {
+		t.Fatalf("status after writing through the returned lease = %+v, want %+v", st, want)
+	}
+
+	renewed, err := m.Renew(ctx, id, "", 0)
+	if err != nil || renewed.Holder != "alpha" || renewed.ID != id {
+		t.Fatalf("renew with the real id after the forgery = %+v, %v", renewed, err)
+	}
+	renewed.ExpiresAt = time.Time{}
+	again, err := m.Acquire(ctx, "alpha", "run", "sess-a", 0, 0)
+	if err != nil || again.ID != id {
+		t.Fatalf("idempotent re-acquire = %+v, %v; want id %s", again, err, id)
+	}
+	again.ID = "forged"
+	if st := m.Status("sess-a"); st.ExpiresInSecs != 120 || !st.Held {
+		t.Fatalf("status after writing through renewed/re-acquired leases = %+v", st)
+	}
+	if err := m.Release(id, ""); err != nil {
+		t.Fatalf("release with the real id: %v", err)
+	}
+}
+
+// TestAcquireCanceledContextTakesNothing: a ctx that is already
+// canceled makes Acquire return ctx.Err() without touching the lease,
+// whether the lease is free (it must not be taken) or held (the
+// answer is the cancellation, not ErrHeld).
+func TestAcquireCanceledContextTakesNothing(t *testing.T) {
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if l, err := m.Acquire(ctx, "gone", "run", "sess-gone", 0, 0); l != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("acquire with a canceled ctx on a free lease = %+v, %v; want no lease and context.Canceled", l, err)
+	}
+	if st := m.Status("sess-gone"); st.Held {
+		t.Fatalf("a canceled caller left a lease behind: %+v", st)
+	}
+
+	if _, err := m.Acquire(context.Background(), "holder", "run", "sess-h", 0, 0); err != nil {
+		t.Fatalf("holder acquire: %v", err)
+	}
+	if l, err := m.Acquire(ctx, "gone", "run", "sess-gone", 0, 30); l != nil || !errors.Is(err, context.Canceled) || errors.Is(err, ErrHeld) {
+		t.Fatalf("waiting acquire with a canceled ctx = %+v, %v; want no lease and context.Canceled", l, err)
+	}
+	clock.assertNoArmedTimers(t)
+}
+
+// TestNilContextAndEmptyHolder: a nil ctx means Background; an empty
+// holder is refused and takes nothing.
+func TestNilContextAndEmptyHolder(t *testing.T) {
+	m := NewManager(Options{})
+	l, err := m.Acquire(nil, "alpha", "run", "", 0, 0)
+	if err != nil {
+		t.Fatalf("acquire with nil ctx: %v", err)
+	}
+	if _, err := m.Renew(nil, l.ID, "", 0); err != nil {
+		t.Fatalf("renew with nil ctx: %v", err)
+	}
+	if err := m.Release(l.ID, ""); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	if l, err := m.Acquire(nil, "", "run", "sess-a", 0, 0); l != nil || err == nil {
+		t.Fatalf("acquire with an empty holder = %+v, %v; want an error and no lease", l, err)
+	}
+	if st := m.Status("sess-a"); st.Held {
+		t.Fatalf("an empty-holder acquire took the lease: %+v", st)
+	}
+}
+
+func TestClampTTL(t *testing.T) {
+	cases := []struct {
+		name    string
+		opts    Options
+		ttlSecs int
+		want    time.Duration
+	}{
+		{"zero options use the default", Options{}, 0, DefaultTTL},
+		{"negative ttl means the default", Options{DefaultTTL: 45 * time.Second}, -5, 45 * time.Second},
+		{"below MinTTL is raised", Options{}, 1, MinTTL},
+		{"explicit value inside the range", Options{}, 300, 300 * time.Second},
+		{"above MaxTTL is cut", Options{}, 601, DefaultMaxTTL},
+		{"absurd ttl is cut, not overflowed", Options{}, math.MaxInt, DefaultMaxTTL},
+		{"default above MaxTTL is cut", Options{DefaultTTL: 700 * time.Second}, 0, DefaultMaxTTL},
+		{"MaxTTL below MinTTL wins", Options{MaxTTL: 5 * time.Second}, 0, 5 * time.Second},
+		{"sub-second MaxTTL is kept exactly", Options{MaxTTL: 15*time.Second + 500*time.Millisecond}, 600, 15*time.Second + 500*time.Millisecond},
+		{"sub-second MaxTTL below MinTTL still wins", Options{MaxTTL: 500 * time.Millisecond}, 0, 500 * time.Millisecond},
+		{"absurd MaxTTL is not overflowed", Options{MaxTTL: math.MaxInt64}, math.MaxInt32, time.Duration(math.MaxInt32) * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeClock(time.Unix(1_700_000_000, 0))
+			opts := tc.opts
+			opts.Now, opts.NewTimer = clock.Now, clock.NewTimer
+			m := NewManager(opts)
+
+			l, err := m.Acquire(context.Background(), "holder", "run", "sess", tc.ttlSecs, 0)
+			if err != nil {
+				t.Fatalf("acquire: %v", err)
+			}
+			if got := l.ExpiresAt.Sub(l.AcquiredAt); got != tc.want {
+				t.Fatalf("effective ttl = %v, want %v", got, tc.want)
+			}
+			if err := m.Release(l.ID, ""); err != nil {
+				t.Fatalf("release: %v", err)
+			}
+		})
+	}
+}
+
+func TestClampWait(t *testing.T) {
+	cases := []struct {
+		name     string
+		opts     Options
+		waitSecs int
+		want     time.Duration
+	}{
+		{"negative wait is 0", Options{}, -1, 0},
+		{"zero wait", Options{}, 0, 0},
+		{"inside MaxWait", Options{}, 5, 5 * time.Second},
+		{"above MaxWait is cut", Options{}, 31, DefaultMaxWait},
+		{"absurd wait is cut, not overflowed", Options{}, math.MaxInt, DefaultMaxWait},
+		{"zero MaxWait means the default", Options{MaxWait: 0}, 45, DefaultMaxWait},
+		{"negative MaxWait means the default", Options{MaxWait: -time.Second}, 45, DefaultMaxWait},
+		{"sub-second MaxWait is kept exactly", Options{MaxWait: 300 * time.Millisecond}, 1, 300 * time.Millisecond},
+		{"MaxWait with a fraction is not truncated", Options{MaxWait: 1500 * time.Millisecond}, 60, 1500 * time.Millisecond},
+		{"absurd MaxWait is not overflowed", Options{MaxWait: math.MaxInt64}, math.MaxInt32, time.Duration(math.MaxInt32) * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := waitBudget(t, tc.opts, tc.waitSecs); got != tc.want {
+				t.Fatalf("effective wait = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// waitBudget measures how long a waiter with waitSecs would block
+// before its wait deadline. The holder takes an effectively endless
+// lease, so the timer the waiter arms tracks its own deadline rather
+// than the lease expiry; a waiter that returns without arming a timer
+// has a zero budget.
+func waitBudget(t *testing.T, opts Options, waitSecs int) time.Duration {
+	t.Helper()
+	start := time.Unix(1_700_000_000, 0)
+	clock := newFakeClock(start)
+	opts.Now, opts.NewTimer = clock.Now, clock.NewTimer
+	opts.MaxTTL = math.MaxInt64
+	m := NewManager(opts)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := m.Acquire(ctx, "holder", "hold", "sess-holder", math.MaxInt32, 0); err != nil {
+		t.Fatalf("holder acquire: %v", err)
+	}
+	res := startWaiter(ctx, m, "waiter", "probe", "sess-waiter", 0, waitSecs)
+
+	budget := time.Now().Add(5 * time.Second)
+	for len(clock.liveDeadlines()) == 0 {
+		select {
+		case r := <-res:
+			if r.lease != nil || !errors.Is(r.err, ErrHeld) {
+				t.Fatalf("waiter returned without arming a timer: %+v, want an immediate ErrHeld", r)
+			}
+			return 0
+		default:
+		}
+		if time.Now().After(budget) {
+			t.Fatalf("waiter neither armed a timer nor returned within 5s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	got := clock.liveDeadlines()[0].Sub(start)
+
+	cancel()
+	if r := waitResult(t, res); r.lease != nil || !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("waiter after cancel = %+v, %v; want context.Canceled", r.lease, r.err)
+	}
+	clock.assertNoArmedTimers(t)
+	return got
+}
+
+func TestSecsUntilRoundsUp(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cases := []struct {
+		left time.Duration
+		want int
+	}{
+		{-time.Second, 0},
+		{0, 0},
+		{time.Nanosecond, 1},
+		{time.Second - time.Nanosecond, 1},
+		{time.Second, 1},
+		{time.Second + time.Nanosecond, 2},
+		{119 * time.Second, 119},
+		{120*time.Second + 500*time.Millisecond, 121},
+		{math.MaxInt64, int((math.MaxInt64 / time.Second) + 1)},
+	}
+	for _, tc := range cases {
+		if got := secsUntil(now, now.Add(tc.left)); got != tc.want {
+			t.Fatalf("secsUntil(%v) = %d, want %d", tc.left, got, tc.want)
+		}
+	}
+}
+
+// TestStatusExpiresInSecsAtBoundary: the last nanosecond before
+// expiry still reports 1, the expiry instant itself reports nothing.
+func TestStatusExpiresInSecsAtBoundary(t *testing.T) {
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+	if _, err := m.Acquire(context.Background(), "alpha", "run", "sess-a", 120, 0); err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if got := m.Status("").ExpiresInSecs; got != 120 {
+		t.Fatalf("expires_in_s right after acquire = %d, want 120", got)
+	}
+	clock.Advance(119 * time.Second)
+	if got := m.Status("").ExpiresInSecs; got != 1 {
+		t.Fatalf("expires_in_s 1s before expiry = %d, want 1", got)
+	}
+	clock.Advance(time.Second - time.Nanosecond)
+	if st := m.Status(""); !st.Held || st.ExpiresInSecs != 1 {
+		t.Fatalf("status 1ns before expiry = %+v, want held with expires_in_s 1", st)
+	}
+	clock.Advance(time.Nanosecond)
+	if st := m.Status("sess-a"); st != (Status{}) {
+		t.Fatalf("status at the expiry instant = %+v, want the zero Status", st)
 	}
 }

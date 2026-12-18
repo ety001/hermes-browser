@@ -61,6 +61,8 @@ const (
 // Lease is a held foreground-input lease. ID doubles as the bearer
 // token for the CLI face (§3.2); OwnerSession carries the MCP session
 // identity of the acquirer and is empty for session-less callers.
+// Every Lease handed out by the Manager is a copy: mutating it never
+// changes the Manager's state.
 type Lease struct {
 	ID           string
 	Holder       string
@@ -92,6 +94,7 @@ var ErrHeld = errors.New("lease held by another holder")
 // HeldError carries the current holder's registration info alongside
 // ErrHeld. ExpiresInSecs is the remaining lifetime rounded up, so a
 // driver can decide whether waiting for the lease is worthwhile.
+// It never contains the holder's lease ID.
 type HeldError struct {
 	Holder        string
 	Purpose       string
@@ -174,7 +177,10 @@ type Manager struct {
 
 // NewManager builds a Manager. Non-positive TTL/wait options are
 // normalized to the package defaults so a zero-value Options stays
-// usable; tests that need other values pass them explicitly.
+// usable; tests that need other values pass them explicitly. There is
+// deliberately no way to disable waiting through MaxWait: a zero value
+// means "default", and the config layer (P1-1) requires max_wait_s to
+// be positive.
 func NewManager(opts Options) *Manager {
 	if opts.DefaultTTL <= 0 {
 		opts.DefaultTTL = DefaultTTL
@@ -208,6 +214,10 @@ func NewManager(opts Options) *Manager {
 // waitSecs == 0 reports ErrHeld right away and waitSecs > 0 blocks
 // until the lease is released, it expires, the wait budget runs out
 // (→ ErrHeld) or ctx is canceled (→ ctx.Err()).
+//
+// ctx must not already be canceled: the call then returns ctx.Err()
+// without touching the lease, so a vanished caller never leaves one
+// behind. The returned Lease is a copy.
 func (m *Manager) Acquire(ctx context.Context, holder, purpose, session string, ttlSecs, waitSecs int) (*Lease, error) {
 	if holder == "" {
 		// holder is registration info, but it is mandatory: status
@@ -218,6 +228,12 @@ func (m *Manager) Acquire(ctx context.Context, holder, purpose, session string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		// A canceled caller must not take the lease: nobody would be
+		// left to release it and it would block the foreground for a
+		// whole TTL.
+		return nil, err
+	}
 	ttl := m.clampTTL(ttlSecs)
 	deadline := m.now().Add(m.clampWait(waitSecs))
 
@@ -227,9 +243,13 @@ func (m *Manager) Acquire(ctx context.Context, holder, purpose, session string, 
 
 		if m.lease == nil {
 			l, err := m.acquireLocked(holder, purpose, session, ttl)
+			if err != nil {
+				m.mu.Unlock()
+				return nil, err
+			}
 			m.notifyLocked()
 			m.mu.Unlock()
-			return l, err
+			return l, nil
 		}
 
 		// Same session re-acquiring is an idempotent renew (R2): the
@@ -288,9 +308,9 @@ func (m *Manager) Acquire(ctx context.Context, holder, purpose, session string, 
 }
 
 // Renew extends the caller's lease (R2, R4): ExpiresAt moves to
-// now+ttl and the updated lease comes back. ttlSecs <= 0 means the
-// default TTL. Renew never blocks, so ctx is accepted only for
-// signature symmetry with Acquire.
+// now+ttl and the updated lease comes back as a copy. ttlSecs <= 0
+// means the default TTL. Renew never blocks, so ctx is accepted only
+// for signature symmetry with Acquire and is not consulted.
 func (m *Manager) Renew(ctx context.Context, leaseID, session string, ttlSecs int) (*Lease, error) {
 	ttl := m.clampTTL(ttlSecs)
 
@@ -353,14 +373,16 @@ func (m *Manager) Status(callerSession string) Status {
 	}
 }
 
-// acquireLocked installs a fresh lease. Caller must hold mu.
+// acquireLocked installs a fresh lease and returns a copy of it, so
+// the caller can never reach the Manager's state through the result.
+// Caller must hold mu.
 func (m *Manager) acquireLocked(holder, purpose, session string, ttl time.Duration) (*Lease, error) {
 	id, err := newToken()
 	if err != nil {
 		return nil, err
 	}
 	now := m.now()
-	l := &Lease{
+	m.lease = &Lease{
 		ID:           id,
 		Holder:       holder,
 		Purpose:      purpose,
@@ -368,13 +390,16 @@ func (m *Manager) acquireLocked(holder, purpose, session string, ttl time.Durati
 		AcquiredAt:   now,
 		ExpiresAt:    now.Add(ttl),
 	}
-	m.lease = l
-	return l, nil
+	l := *m.lease
+	return &l, nil
 }
 
 // expireLocked drops the current lease once now >= ExpiresAt (R3).
 // Lazy by design: there is no sweeper, so the first access after
-// expiry — from any caller — performs the cleanup. Caller must hold mu.
+// expiry — from any caller — performs the cleanup. It does not wake
+// waiters: every waiter already owns a timer at or before the expiry
+// it snapshotted, and the expiry can only move through paths that do
+// notify. Caller must hold mu.
 func (m *Manager) expireLocked() {
 	if m.lease != nil && !m.now().Before(m.lease.ExpiresAt) {
 		m.lease = nil
@@ -382,9 +407,10 @@ func (m *Manager) expireLocked() {
 }
 
 // notifyLocked wakes every current waiter by closing the broadcast
-// channel. Release must wake waiters immediately; renew and acquire
-// are covered too because they can move the expiry earlier than a
-// waiter's timer. Caller must hold mu.
+// channel and installing a fresh one for the next generation. Release
+// must wake waiters immediately; renew and acquire are covered too
+// because they can move the expiry earlier than a waiter's timer.
+// Caller must hold mu.
 func (m *Manager) notifyLocked() {
 	close(m.changed)
 	m.changed = make(chan struct{})
@@ -393,12 +419,13 @@ func (m *Manager) notifyLocked() {
 // isOwner is the single authorization gate (R4): Renew, Release and
 // the "is it me" decisions all compare through it. A non-empty
 // leaseID is matched against the lease token with a constant-time
-// compare (it is a bearer credential); otherwise ownership falls back
-// to MCP session identity. An empty session never matches anything —
-// a caller without session identity cannot claim a session-bound
-// lease, and a lease taken without a session (CLI face) cannot be
-// claimed by session either — so session-less callers must present
-// lease_id for renew/release.
+// compare (it is a bearer credential) and is authoritative — a wrong
+// lease_id fails even for the owning session; otherwise ownership
+// falls back to MCP session identity. An empty session never matches
+// anything — a caller without session identity cannot claim a
+// session-bound lease, and a lease taken without a session (CLI face)
+// cannot be claimed by session either — so session-less callers must
+// present lease_id for renew/release.
 func isOwner(l *Lease, leaseID, session string) bool {
 	if leaseID != "" {
 		return subtle.ConstantTimeCompare([]byte(leaseID), []byte(l.ID)) == 1
@@ -414,35 +441,39 @@ func isOwner(l *Lease, leaseID, session string) bool {
 // clamped to [MinTTL, MaxTTL], with MaxTTL winning if the configured
 // bounds contradict each other (too-short leases fail safe by
 // expiring early; too-long ones would over-occupy the foreground).
-// The arithmetic stays in whole seconds: it is the unit every caller
-// (ttl_s, config) speaks, and it keeps an absurd ttlSecs from
-// overflowing the int64 behind time.Duration.
+// The arithmetic stays in whole seconds — it is the unit every caller
+// (ttl_s, config) speaks and it keeps an absurd ttlSecs from
+// overflowing the int64 behind time.Duration — but the bounds
+// themselves are compared as durations, so a sub-second MaxTTL is
+// honoured exactly instead of being truncated away.
 func (m *Manager) clampTTL(ttlSecs int) time.Duration {
-	secs := int(m.defaultTTL / time.Second)
+	secs := int64(m.defaultTTL / time.Second)
 	if ttlSecs > 0 {
-		secs = ttlSecs
+		secs = int64(ttlSecs)
 	}
-	if secs < int(MinTTL/time.Second) {
-		secs = int(MinTTL / time.Second)
+	if secs < int64(MinTTL/time.Second) {
+		secs = int64(MinTTL / time.Second)
 	}
-	if maxSecs := int(m.maxTTL / time.Second); secs > maxSecs {
-		secs = maxSecs
+	if secs > int64(m.maxTTL/time.Second) {
+		return m.maxTTL
 	}
 	return time.Duration(secs) * time.Second
 }
 
 // clampWait resolves the effective wait (§3.5): negative becomes 0
-// and anything above MaxWait is cut to it. MaxWait is invariant I7's
-// structural bound — MCP clients time out single tool calls well
-// below a longer block and would misread "lease held" as "server
-// gone"; longer waits belong in the driver's client-side loop.
+// and anything above MaxWait is cut to it (as a duration, so a
+// sub-second MaxWait is not truncated to zero). MaxWait is invariant
+// I7's structural bound — MCP clients time out single tool calls
+// well below a longer block and would misread "lease held" as
+// "server gone"; longer waits belong in the driver's client-side
+// loop.
 func (m *Manager) clampWait(waitSecs int) time.Duration {
-	secs := waitSecs
+	secs := int64(waitSecs)
 	if secs < 0 {
 		secs = 0
 	}
-	if maxSecs := int(m.maxWait / time.Second); secs > maxSecs {
-		secs = maxSecs
+	if secs > int64(m.maxWait/time.Second) {
+		return m.maxWait
 	}
 	return time.Duration(secs) * time.Second
 }
@@ -459,13 +490,19 @@ func heldError(l *Lease, now time.Time) *HeldError {
 
 // secsUntil is the whole seconds from now until until, rounded up so
 // a lease with a fraction of a second left still reports 1, and
-// floored at 0 for an already-expired instant.
+// floored at 0 for an already-expired instant. It divides before it
+// rounds so an absurd remaining lifetime cannot overflow the
+// nanosecond count.
 func secsUntil(now, until time.Time) int {
 	d := until.Sub(now)
 	if d <= 0 {
 		return 0
 	}
-	return int((d + time.Second - time.Nanosecond) / time.Second)
+	secs := d / time.Second
+	if d%time.Second != 0 {
+		secs++
+	}
+	return int(secs)
 }
 
 // newToken returns a random 128-bit hex token. Acquire hands it out
