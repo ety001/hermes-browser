@@ -2,6 +2,7 @@ package lease
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -62,6 +63,141 @@ func TestSmoke(t *testing.T) {
 	}
 }
 
+// TestAcquireIdleSetsAllFields pins the lease a free Manager grants on
+// the direct path (wait == 0): every field comes from the call and the
+// clock, the token is the documented 128-bit hex value, and a second
+// grant after a release never reuses the first token.
+func TestAcquireIdleSetsAllFields(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	clock := newFakeClock(start)
+	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+	ctx := context.Background()
+
+	l, err := m.Acquire(ctx, "alpha", "alpha run", "sess-a", 0, 0)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if len(l.ID) != 32 {
+		t.Fatalf("lease id %q is %d chars, want 32 (128-bit hex token)", l.ID, len(l.ID))
+	}
+	if _, err := hex.DecodeString(l.ID); err != nil {
+		t.Fatalf("lease id %q is not hex: %v", l.ID, err)
+	}
+	if l.Holder != "alpha" || l.Purpose != "alpha run" || l.OwnerSession != "sess-a" {
+		t.Fatalf("lease registration info = %+v, want holder/purpose/session from the call", l)
+	}
+	if !l.AcquiredAt.Equal(start) {
+		t.Fatalf("acquired at %v, want %v (the frozen clock)", l.AcquiredAt, start)
+	}
+	if want := start.Add(DefaultTTL); !l.ExpiresAt.Equal(want) {
+		t.Fatalf("expires at %v, want %v (default ttl)", l.ExpiresAt, want)
+	}
+	if err := m.Release(l.ID, ""); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	second, err := m.Acquire(ctx, "beta", "beta run", "sess-b", 0, 0)
+	if err != nil {
+		t.Fatalf("second acquire: %v", err)
+	}
+	if second.ID == l.ID {
+		t.Fatal("two grants reused one lease id")
+	}
+	if !second.AcquiredAt.Equal(start) || second.ExpiresAt != start.Add(DefaultTTL) {
+		t.Fatalf("second lease = %+v, want the same frozen-clock window", second)
+	}
+}
+
+// TestRenewPushesExpiryKeepsIdentity pins Renew (R2) on the injected
+// clock. ExpiresAt moves to now + ttl — the caller's own ttl, the
+// default when it asks for none, under the same bounds as Acquire —
+// while the identity registered at acquisition (token, holder, purpose,
+// session, AcquiredAt) stays put; and a renewed lease really outlives
+// the expiry it was born with. Before this the only check of Renew's
+// effect on time was TestSmoke's relative "later than before" on the
+// real clock with the default ttl, so a Renew that ignored its ttl
+// argument passed the suite.
+func TestRenewPushesExpiryKeepsIdentity(t *testing.T) {
+	ctx := context.Background()
+	start := time.Unix(1_700_000_000, 0)
+
+	cases := []struct {
+		name    string
+		byToken bool
+		step    time.Duration // how far the clock moves before the renew
+		ttlSecs int
+		wantTTL time.Duration
+	}{
+		{"explicit ttl, by token", true, 4 * time.Second, 50, 50 * time.Second},
+		{"default ttl, by session", false, time.Second, 0, DefaultTTL},
+		{"ttl below MinTTL is raised, by token", true, time.Second, 1, MinTTL},
+		{"ttl above MaxTTL is cut, by session", false, time.Second, math.MaxInt, DefaultMaxTTL},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeClock(start)
+			m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+			a, err := m.Acquire(ctx, "alpha", "alpha run", "sess-a", 30, 0)
+			if err != nil {
+				t.Fatalf("acquire: %v", err)
+			}
+
+			clock.Advance(tc.step)
+			leaseID, session := "", "sess-a"
+			if tc.byToken {
+				leaseID, session = a.ID, ""
+			}
+			r, err := m.Renew(ctx, leaseID, session, tc.ttlSecs)
+			if err != nil {
+				t.Fatalf("renew: %v", err)
+			}
+			if r.ID != a.ID || r.Holder != a.Holder || r.Purpose != a.Purpose ||
+				r.OwnerSession != a.OwnerSession || !r.AcquiredAt.Equal(a.AcquiredAt) {
+				t.Fatalf("renewed lease = %+v; want the identity registered at acquisition (%+v)", r, a)
+			}
+			want := start.Add(tc.step).Add(tc.wantTTL)
+			if !r.ExpiresAt.Equal(want) {
+				t.Fatalf("renewed lease expires at %v, want %v (now %v + %v)", r.ExpiresAt, want, start.Add(tc.step), tc.wantTTL)
+			}
+			// The Manager's state moved with the returned copy.
+			if st := m.Status("sess-b"); !st.Held || st.Holder != "alpha" ||
+				!st.ExpiresAt.Equal(want) || !st.AcquiredAt.Equal(start) {
+				t.Fatalf("status after the renew = %+v; want acquired %v, expires %v", st, start, want)
+			}
+			clock.assertNoArmedTimers(t)
+		})
+	}
+
+	t.Run("the renewed lease outlives the expiry it was born with", func(t *testing.T) {
+		clock := newFakeClock(start)
+		m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+		if _, err := m.Acquire(ctx, "alpha", "alpha run", "sess-a", 30, 0); err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+
+		clock.Advance(29 * time.Second) // T+29s: one second before the original expiry.
+		r, err := m.Renew(ctx, "", "sess-a", 0)
+		if err != nil {
+			t.Fatalf("renew: %v", err)
+		}
+		if want := start.Add(149 * time.Second); !r.ExpiresAt.Equal(want) {
+			t.Fatalf("renewed lease expires at %v, want %v", r.ExpiresAt, want)
+		}
+
+		clock.Advance(time.Second) // T+30s: the instant the lease was born to die at.
+		if st := m.Status("sess-b"); !st.Held || st.Holder != "alpha" || st.ExpiresInSecs != 119 {
+			t.Fatalf("status at the original expiry after a renew = %+v, want still held with 119s left", st)
+		}
+		clock.Advance(118 * time.Second) // T+148s.
+		if st := m.Status("sess-a"); !st.Held || !st.OwnerIsCaller || st.ExpiresInSecs != 1 {
+			t.Fatalf("status 1s before the renewed expiry = %+v, want held by the caller with 1s left", st)
+		}
+		clock.Advance(time.Second) // T+149s: the renewed expiry.
+		assertLeaseGone(t, m)
+		clock.assertNoArmedTimers(t)
+	})
+}
+
 // acquireResult is what a background waiter hands back.
 type acquireResult struct {
 	lease *Lease
@@ -99,6 +235,17 @@ func assertStillWaiting(t testing.TB, res <-chan acquireResult) {
 	case r := <-res:
 		t.Fatalf("lease: waiter returned before it could be woken: %+v", r)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// assertLeaseGone fails the test unless every caller — the holder's
+// session, a stranger's and a session-less one — sees the zero Status.
+func assertLeaseGone(t *testing.T, m *Manager) {
+	t.Helper()
+	for _, session := range []string{"", "sess-a", "sess-b"} {
+		if st := m.Status(session); st != (Status{}) {
+			t.Fatalf("status as seen by %q = %+v, want the zero Status", session, st)
+		}
 	}
 }
 
@@ -214,6 +361,188 @@ func TestAcquireWaitWakesOnLeaseExpiry(t *testing.T) {
 		t.Fatalf("status for the new holder = %+v", st)
 	}
 	clock.assertNoArmedTimers(t)
+}
+
+// heldManager builds a Manager on an injected clock whose only lease
+// is alpha's, taken with the minimum TTL at the instant the clock
+// starts. The clock is left at that start, so a test can move it to
+// ExpiresAt — or just short of it — without a Manager call in between.
+func heldManager(t *testing.T) (*fakeClock, *Manager, *Lease) {
+	t.Helper()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+	a, err := m.Acquire(context.Background(), "alpha", "alpha run", "sess-a", int(MinTTL/time.Second), 0)
+	if err != nil {
+		t.Fatalf("alpha acquire: %v", err)
+	}
+	if want := clock.Now().Add(MinTTL); !a.ExpiresAt.Equal(want) {
+		t.Fatalf("alpha expires at %v, want %v", a.ExpiresAt, want)
+	}
+	return clock, m, a
+}
+
+// assertTakeoverAtExpiry has beta take a lease that has just died and
+// checks the grant is fresh: a new token stamped at the expiry
+// instant, after which alpha's token and session are both dead.
+func assertTakeoverAtExpiry(t *testing.T, m *Manager, dead *Lease) {
+	t.Helper()
+	ctx := context.Background()
+	b, err := m.Acquire(ctx, "beta", "beta run", "sess-b", 0, 0)
+	if err != nil {
+		t.Fatalf("beta acquire after expiry: %v", err)
+	}
+	if b.ID == "" || b.ID == dead.ID || b.Holder != "beta" || b.Purpose != "beta run" || b.OwnerSession != "sess-b" {
+		t.Fatalf("takeover lease = %+v, want fresh registration for beta", b)
+	}
+	if !b.AcquiredAt.Equal(dead.ExpiresAt) {
+		t.Fatalf("takeover acquired at %v, want %v (the expiry instant)", b.AcquiredAt, dead.ExpiresAt)
+	}
+	if st := m.Status("sess-b"); !st.Held || !st.OwnerIsCaller || st.Holder != "beta" {
+		t.Fatalf("status for beta after the takeover = %+v", st)
+	}
+	if st := m.Status("sess-a"); !st.Held || st.Holder != "beta" || st.OwnerIsCaller {
+		t.Fatalf("status for the expired holder after the takeover = %+v", st)
+	}
+	if _, err := m.Renew(ctx, dead.ID, "", 0); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("renew with the dead token after the takeover = %v, want ErrNotOwner", err)
+	}
+	if _, err := m.Renew(ctx, "", "sess-a", 0); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("renew by the expired holder's session after the takeover = %v, want ErrNotOwner", err)
+	}
+	if err := m.Release(dead.ID, ""); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("release with the dead token after the takeover = %v, want ErrNotOwner", err)
+	}
+}
+
+// TestExpiredLeaseTakenByNextCaller pins the lazy-expiry contract (R3)
+// on the direct paths, with no waiter involved. One nanosecond before
+// ExpiresAt the lease is fully alive; at the instant itself it is dead
+// and the first access afterwards — whichever entry point that is —
+// performs the cleanup: a read reports nobody holding, the expired
+// holder's renew and release are refused, and an acquire takes over
+// with a fresh token stamped at the expiry instant. Each entry point is
+// exercised as that first access on its own Manager, so none of them
+// can lean on another one's cleanup. The Manager never arms a timer
+// for any of this: there is no sweeper behind the lazy judgment.
+func TestExpiredLeaseTakenByNextCaller(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("nothing was ever held", func(t *testing.T) {
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
+		if _, err := m.Renew(ctx, "", "anyone", 0); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("renew with nothing ever held = %v, want ErrNotOwner", err)
+		}
+		if err := m.Release("", "anyone"); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("release with nothing ever held = %v, want ErrNotOwner", err)
+		}
+		assertLeaseGone(t, m)
+		clock.assertNoArmedTimers(t)
+	})
+
+	t.Run("one nanosecond before expiry", func(t *testing.T) {
+		clock, m, _ := heldManager(t)
+		clock.Advance(MinTTL - time.Nanosecond)
+
+		if st := m.Status("sess-b"); !st.Held || st.Holder != "alpha" {
+			t.Fatalf("status 1ns before expiry = %+v, want still held by alpha", st)
+		}
+		if _, err := m.Renew(ctx, "", "sess-b", 0); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("stranger renew 1ns before expiry = %v, want ErrNotOwner", err)
+		}
+		if _, err := m.Acquire(ctx, "beta", "beta run", "sess-b", 0, 0); !errors.Is(err, ErrHeld) {
+			t.Fatalf("beta acquire 1ns before expiry = %v, want ErrHeld", err)
+		}
+		if st := m.Status("sess-a"); !st.Held || st.Holder != "alpha" || !st.OwnerIsCaller {
+			t.Fatalf("alpha's lease was disturbed 1ns before expiry: %+v", st)
+		}
+		clock.assertNoArmedTimers(t)
+	})
+
+	// Every entry point but Acquire, each as the first access after
+	// expiry on its own Manager.
+	entries := []struct {
+		name  string
+		first func(t *testing.T, m *Manager, a *Lease)
+	}{
+		{"Status by a stranger", func(t *testing.T, m *Manager, a *Lease) {
+			if st := m.Status("sess-b"); st != (Status{}) {
+				t.Fatalf("status by a stranger at the expiry instant = %+v, want the zero Status", st)
+			}
+		}},
+		{"Status by the expired holder's session", func(t *testing.T, m *Manager, a *Lease) {
+			if st := m.Status("sess-a"); st != (Status{}) {
+				t.Fatalf("status by the expired holder at the expiry instant = %+v, want the zero Status", st)
+			}
+		}},
+		{"Renew by the expired holder's token", func(t *testing.T, m *Manager, a *Lease) {
+			if l, err := m.Renew(ctx, a.ID, "", 0); !errors.Is(err, ErrNotOwner) {
+				t.Fatalf("renew with the expired token = %+v, %v; want no lease and ErrNotOwner", l, err)
+			}
+		}},
+		{"Renew by the expired holder's session", func(t *testing.T, m *Manager, a *Lease) {
+			if l, err := m.Renew(ctx, "", "sess-a", 0); !errors.Is(err, ErrNotOwner) {
+				t.Fatalf("renew by the expired holder's session = %+v, %v; want no lease and ErrNotOwner", l, err)
+			}
+		}},
+		{"Release by the expired holder's token", func(t *testing.T, m *Manager, a *Lease) {
+			if err := m.Release(a.ID, ""); !errors.Is(err, ErrNotOwner) {
+				t.Fatalf("release with the expired token = %v, want ErrNotOwner: the holder must learn its lease died", err)
+			}
+		}},
+		{"Release by the expired holder's session", func(t *testing.T, m *Manager, a *Lease) {
+			if err := m.Release("", "sess-a"); !errors.Is(err, ErrNotOwner) {
+				t.Fatalf("release by the expired holder's session = %v, want ErrNotOwner", err)
+			}
+		}},
+	}
+	for _, tc := range entries {
+		t.Run(tc.name+" is the first access after expiry", func(t *testing.T) {
+			clock, m, a := heldManager(t)
+			clock.Advance(MinTTL) // Exactly ExpiresAt; nobody has looked since.
+
+			tc.first(t, m, a)
+
+			// The cleanup really happened — nothing is held, and the
+			// next caller takes over as if the lease had never existed.
+			assertLeaseGone(t, m)
+			assertTakeoverAtExpiry(t, m, a)
+			clock.assertNoArmedTimers(t)
+		})
+	}
+
+	t.Run("Acquire by a stranger is the first access after expiry", func(t *testing.T) {
+		clock, m, a := heldManager(t)
+		clock.Advance(MinTTL)
+		assertTakeoverAtExpiry(t, m, a)
+		clock.assertNoArmedTimers(t)
+	})
+
+	t.Run("Acquire by the expired holder's own session is the first access after expiry", func(t *testing.T) {
+		clock, m, a := heldManager(t)
+		clock.Advance(MinTTL)
+
+		// The dead lease must not be mistaken for the caller's own: an
+		// idempotent renew here would resurrect it under the old token.
+		b, err := m.Acquire(ctx, "alpha", "second run", "sess-a", 0, 0)
+		if err != nil {
+			t.Fatalf("re-acquire by the expired holder: %v", err)
+		}
+		if b.ID == "" || b.ID == a.ID {
+			t.Fatalf("re-acquire by the expired holder = lease %q, want a fresh token (the dead one was %q)", b.ID, a.ID)
+		}
+		if b.Holder != "alpha" || b.Purpose != "second run" || b.OwnerSession != "sess-a" {
+			t.Fatalf("re-acquire by the expired holder = %+v, want the new registration", b)
+		}
+		if want := a.ExpiresAt.Add(DefaultTTL); !b.AcquiredAt.Equal(a.ExpiresAt) || !b.ExpiresAt.Equal(want) {
+			t.Fatalf("fresh lease runs %v → %v, want %v → %v (stamped at the expiry instant)",
+				b.AcquiredAt, b.ExpiresAt, a.ExpiresAt, want)
+		}
+		if st := m.Status("sess-a"); !st.Held || st.Holder != "alpha" || !st.OwnerIsCaller {
+			t.Fatalf("status after the fresh grant = %+v", st)
+		}
+		clock.assertNoArmedTimers(t)
+	})
 }
 
 // TestAcquireWaitWakesOnReleaseAndStopsTimer covers the wake path
@@ -599,12 +928,15 @@ func TestErrorTypes(t *testing.T) {
 
 // TestAuthPaths walks §3.2: a session-bound lease is renewed and
 // released by session or by lease_id, a session-less lease only by
-// lease_id, an empty session never matches, and Status decides
-// owner_is_caller by session alone.
+// lease_id, an empty session never matches, and Status is readable by
+// every session while deciding owner_is_caller by session alone.
 func TestAuthPaths(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
 	ctx := context.Background()
+
+	// Nothing held yet: every caller sees the zero Status.
+	assertLeaseGone(t, m)
 
 	mustRenew := func(name, leaseID, session string) {
 		t.Helper()
@@ -640,14 +972,17 @@ func TestAuthPaths(t *testing.T) {
 		t.Fatalf("idempotent re-acquire = %+v, %v; want lease %s renewed to %v", again, err, a.ID, start.Add(301*time.Second))
 	}
 
-	if st := m.Status("sess-a"); !st.OwnerIsCaller {
-		t.Fatalf("owner session does not see itself as owner: %+v", st)
-	}
-	if st := m.Status("sess-b"); st.OwnerIsCaller {
-		t.Fatalf("another session sees itself as owner: %+v", st)
-	}
-	if st := m.Status(""); st.OwnerIsCaller {
-		t.Fatalf("a session-less caller sees itself as owner of a session-bound lease: %+v", st)
+	// Status is readable by any session (R5) — alpha's registration
+	// shows through to strangers and to a session-less caller alike —
+	// and only owner_is_caller depends on who is asking.
+	for _, v := range []struct {
+		session string
+		owner   bool
+	}{{"sess-a", true}, {"sess-b", false}, {"", false}} {
+		st := m.Status(v.session)
+		if !st.Held || st.Holder != "alpha" || st.Purpose != "run" || st.OwnerIsCaller != v.owner {
+			t.Fatalf("status as seen by %q = %+v, want alpha's lease readable with owner_is_caller=%v", v.session, st, v.owner)
+		}
 	}
 
 	denied := func(name string, err error) {
@@ -680,6 +1015,9 @@ func TestAuthPaths(t *testing.T) {
 	if err := m.Release(b.ID, ""); err != nil {
 		t.Fatalf("release by token: %v", err)
 	}
+	// Released: back to the zero Status for every caller.
+	assertLeaseGone(t, m)
+	clock.assertNoArmedTimers(t)
 }
 
 // TestConcurrentAcquireExactlyOneWins is the P1-3 DoD: 64 goroutines

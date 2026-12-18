@@ -509,10 +509,12 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   - 错误类型 `ErrHeld`（携带当前持有者信息，不含 `lease_id`）与 `ErrNotOwner`；返回给调用方的 `*Lease` 一律是副本；`ctx` 已取消时 `Acquire` 直接返回 `ctx.Err()`，不占用租约。
   DoD：`go vet` 通过；包不依赖 `internal/mcp` 与 `internal/ws`。
   审计记录（2026-12-18）：修复三处——首次取得时返回的是内部指针而非副本、已取消的 `ctx` 仍会占用租约、亚秒级 `MaxWait` / `MaxTTL` 被截断为 0；新增 `Options.NewTimer` 解决可测试性缺口，并补上两条等待用例、并发压力测试与 18 项变异验证（全部被杀）。
-- [ ] **P1-3 租约单元测试**
+- [x] **P1-3 租约单元测试**
   **扩展** `internal/lease/lease_test.go`（不是从零新增：P1-2 及其审计已放入冒烟、等待超时 / 过期唤醒 / 释放唤醒 / `ctx` 取消、钳制与临界点、错误类型、鉴权路径、并发压力等用例，假时钟在 `fakeclock_test.go`）。逐项核对下面的清单，缺的补齐，已有的不必重写：
   用注入时钟覆盖：取得 / 续租推迟过期 / 过期后他人可取得 / 非持有者续租与释放被拒 / 持有者 release 唤醒等待方 / 租约提前过期时等待方在过期时刻即被唤醒 / `wait` 超时返回持有者信息 / 重复 acquire 幂等 / TTL 与 wait 钳制 / token 与会话两种鉴权。
   DoD：全部通过；≥64 个 goroutine 并发 `Acquire` 时恰好一个成功（`-race`）。
+  覆盖对照（语义 → 用例名，新增用例加 ★）：取得（空闲时成功、字段正确）→ `TestAcquireIdleSetsAllFields`★ + `TestSmoke`；续租推迟过期（ID 与登记信息不变、过期时刻 = now+ttl、越过原过期时刻仍有效）→ `TestRenewPushesExpiryKeepsIdentity`★ + `TestSmoke`；过期后他人可取得（惰性；下一次访问判定，每个入口各自作为过期后的第一次访问）→ `TestExpiredLeaseTakenByNextCaller`★ + `TestStatusExpiresInSecsAtBoundary` + `TestAcquireWaitWakesOnLeaseExpiry`；非持有者续租/释放被拒 → `TestErrorTypes` + `TestAuthPaths`；release 唤醒等待方 → `TestAcquireWaitWakesOnReleaseAndStopsTimer` + `TestAcquireWaitWakesOnReleaseInsideSnapshotWindow`；租约提前过期时等待方在过期时刻被唤醒 → `TestAcquireWaitWakesOnLeaseExpiry`；`wait` 超时返回持有者信息 → `TestAcquireWaitTimeoutReportsHolder`；重复 acquire 幂等（同 ID、过期后移）→ `TestAuthPaths`；TTL/wait 钳制 → `TestClampTTL` + `TestClampWait`；token/会话两种鉴权（空会话永不相等）→ `TestAuthPaths`；无人持有 renew/release → `TestErrorTypes` + `TestExpiredLeaseTakenByNextCaller`★（从未持有）；Status（任何会话可读、owner_is_caller 相反、无人持有时零值）→ `TestAuthPaths` + `TestStatusExpiresInSecsAtBoundary`；并发恰好一个成功（64 goroutine，`-race`）→ `TestConcurrentAcquireExactlyOneWins`。
+  审计记录（2026-12-18）：变异验证（仓库外副本，`go test -race`）在原提交上发现三个存活变异——`Renew`、`Release` 各自作为过期后的第一次访问时去掉惰性清理（原用例先调 `Status` 完成清理，二者只见过已清空的 Manager）、`Renew` 忽略 `ttl` 参数（原只有真实时钟下的相对断言）。修复：`TestExpiredLeaseTakenByNextCaller` 改为每个入口（`Status`、`Renew`、`Release` 各两种调用方，`Acquire` 两种）分别作为过期后第一次访问的子测试；新增 `TestRenewPushesExpiryKeepsIdentity`；`TestAuthPaths` 补"任何会话可读"与无人持有时的零值。修复后 18 项定向变异（含 `expireLocked` 空操作、`Acquire` 不设置 Purpose / OwnerSession、过期后旧持有者续租）与 P1-2 的 18 项变异全部被杀；去掉 `Acquire` 的互斥锁时 64 goroutine 用例报 `DATA RACE`。
 - [ ] **P1-4 注册 4 个 MCP 工具与 handler**
   `internal/mcp/tools.go`：定义 `input_lease_acquire`（`holder` 必填、`purpose`、`ttl_s`、`wait_s`）、`input_lease_renew`（`ttl_s`、`lease_id`）、`input_lease_release`（`lease_id`）、`input_lease_status`，并在 `registerTools` 注册；`Server` 增加 `leases *lease.Manager`，`NewServer` 用配置构造。
   错误文本固定为 `Error [LEASE_HELD]: holder=<h> purpose=<p> expires_in_s=<n>` 与 `Error [LEASE_NOT_OWNER]: …`。
