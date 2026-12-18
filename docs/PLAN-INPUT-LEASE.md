@@ -464,7 +464,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 | P3-3 | 调研 OQ1（人工接管） | — | 按需 |
 | P3-4 | 评估 OQ2（同 tab 并发写） | — | 按需 |
 
-### 11.1 P0 基线加固（`feat/lease-p0`）
+### 11.1 P0 基线加固
 
 - [x] **P0-1 新建 test workflow 与 `make test-race`**
   现状：`.github/workflows/ci.yml` 的工作流名是 `release`，**只在 release 发布时触发**，而且只做构建、打包、上传，不跑任何测试。所以不能把测试加进这个文件——加了也只在发版时跑。新建 `.github/workflows/test.yml`（`on: push` 与 `pull_request`），内容为 `go vet ./...` + `go test -race ./...`，Go 版本沿用 release 工作流里钉死的 `1.27.3`（安全原因，见提交 956893a）。`Makefile` 增加 `test-race` 目标；现有 `lint`（`go vet`）不动。
@@ -472,9 +472,9 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P0-2 `Server` 状态加锁**
   `internal/mcp/server.go`：`Server` 增加 `mu sync.Mutex`；`lockedTabID`、`lastTabID` 保持字段名，但只经访问器读写：`lockedTab()`、`setLockedTab(id)`、`lastTab()`、`setLastTab(id)`，以及一个把"检查+赋值"包进同一临界区的 `withTabState(func(locked, last int) (int, int))`。
   DoD：`grep -n "\.lockedTabID\|\.lastTabID" internal/mcp/*.go` 只命中访问器内部的行。
-- [ ] **P0-3 替换裸访问**
-  共 18 处：`server.go` L49、L50、L60、L61；`tools.go` L251、L253、L266、L286、L732、L734、L735、L749、L752、L759、L760、L774、L776、L796（以合并时实际行号为准）。`lock_tab`（L727）、`unlock_tab`（L758）、`new_tab`（L769）三个 handler 的"读—判断—写"必须在同一临界区。
-  DoD：`make build`、`make test` 通过；对外行为逐字节不变。
+- [x] **P0-3 替换裸访问**（已并入 P0-2 的 PR #3，无独立 PR）
+  P0-2 的 DoD（grep 只命中访问器内部行）要求把全部 18 处裸访问一次替换完，所以这项工作随 PR #3 完成。原文还要求 `lock_tab` / `unlock_tab` / `new_tab` 三个 handler 的"读—判断—写"同处一个临界区——这对 `lock_tab` 与 `new_tab` 不可行：它们的检查与写入之间隔着一次扩展往返，要原子就只能持锁做 I/O（所有 handler 都会排在扩展延迟后面）。实际落地的口径：**纯内存的状态转换是原子的**（访问器 / `withTabState`）；跨 I/O 的"检查 → 往返 → 写入"保持原样，可能的交错（例如两个 `lock_tab` 并发时 server 记录的锁与扩展的锁不一致）是既有行为，由 P2-3"server 不再向扩展同步 lock"消除。
+  DoD：`make build`、`make test` 通过；对外行为不变（PR #3 含 `tab_id=0` 的回归用例）。
 - [ ] **P0-4 会话身份助手**
   新增 `internal/mcp/session.go`：`func sessionID(ctx context.Context) string`，取 `server.ClientSessionFromContext(ctx)`，为 nil 时返回 `""`。
   DoD：带会话与不带会话两种 ctx 的单测（用 `server.NewInProcessSession` + `MCPServer().WithContext`）。
@@ -488,7 +488,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   PR 合并 → `make build` → 把二进制替换到 44.3 的 `/root/Apps/hermes-browser/hermes-browser`（先备份旧文件）→ `ssh crossdesk 'systemctl restart hermes-browser'`（系统级单元，不是 user 单元；详见 OPERATIONS.md §1）。重启会让扩展进入 1–30 秒的重连窗口，避开 Gemini 写序列和 AWS 续期窗口执行。
   DoD：44.3 上二进制的 sha256 与本地构建产物一致（OPERATIONS.md §2）；`/health` 返回 `extension_connected: true`；现有 Gemini 流程冒烟一次无差异。
 
-### 11.2 P1 租约核心（`feat/lease-p1`）
+### 11.2 P1 租约核心
 
 - [ ] **P1-1 配置段 `input_lease`**
   `internal/config/config.go`：新增 `InputLeaseConfig{DefaultTTLSecs, MaxTTLSecs, MaxWaitSecs int; Mode string}` 挂到 `Config`；`DefaultConfig` 给 120 / 600 / 30 / `off`（`max_wait_s` 默认 30 是不变量 I7 的落点）；`applyEnvOverrides` 支持 `HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`；`Load` 校验 `Mode ∈ {off, advisory, strict}`，非法值返回错误。
@@ -543,7 +543,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   PR 合并 → `make build` → 替换 44.3 的二进制（备份旧文件）→ `ssh crossdesk 'systemctl restart hermes-browser'`。在 44.3 上验证：`/health` OK；`tools/list` 为 23；`/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-browser/configs/deploy.yaml lease status` 返回 `held=false`（这一条同时证明 CLI 找得到配置和 token）；现有 Gemini 头脑风暴跑一轮，`mode=off` 下与之前无差异。
   DoD：以上四项在 44.3 上实测通过。
 
-### 11.3 P1.5 驱动接入（`feat/lease-p1.5`）
+### 11.3 P1.5 驱动接入
 
 - [x] **P1.5-1 核实 #2：hb 客户端会话生命周期**（评审时已完成）
   结论：`hb_client_from_config()` 只 initialize 一次，`McpHttp` 之后复用 `Mcp-Session-Id`。走会话绑定，不需要 `lease_id`。已回填 §5.1。
@@ -563,7 +563,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [ ] **P1.5-6 文档**
   `docs/OPERATIONS.md` §4 由 pgrep 约定改写为租约流程（pgrep 保留为 server 不可用时的兜底）；§5.3 登记 `aws-sso-auth` 与 `gemini-brainstorm` 两个 holder 及各自持有窗口。
 
-### 11.4 P2 会话隔离与强制（`feat/lease-p2`）
+### 11.4 P2 会话隔离与强制
 
 - [ ] **P2-1 统一发送入口 `sendCmd`**
   现状：`tools.go` 有 21 处 `s.hub.SendCommand(`，错误处理分散在 19 处；"收到 `TAB_CLOSED` 时清锁"没有现成落脚点。新增 `s.sendCmd(ctx, method, params, tabID)`（内部调 `hub.SendCommand`），把全部 21 处迁移过去；本任务**只搬运、不改行为**，单独提交、先于本阶段其余改动合并。
