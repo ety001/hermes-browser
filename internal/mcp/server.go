@@ -21,6 +21,13 @@ type Server struct {
 	// the input_lease_* tools (lease_tools.go) never touch the extension.
 	leases *lease.Manager
 
+	// now is the clock the lease Manager judges expiry on and the lease
+	// tools compute expires_in_s on — one field for both (the Manager
+	// reads it through an indirection in NewServer), so a tool's answer can
+	// never disagree with the Manager. time.Now in production; tests swap it
+	// for a frozen clock before the server is used (freezeLeaseClock).
+	now func() time.Time
+
 	// mu guards the tab-tracking state below. MCP handlers run
 	// concurrently (one goroutine per tool call) and share these fields,
 	// so every access goes through the mutex-guarded accessors in this
@@ -35,17 +42,20 @@ func NewServer(cfg *config.Config, hub *ws.Hub) *Server {
 	s := &Server{
 		cfg: cfg,
 		hub: hub,
-		// Now / NewTimer stay nil: NewManager falls back to the real
-		// clock and time.NewTimer. The configured seconds become
-		// durations; NewManager normalizes non-positive values to its
-		// package defaults, matching the config layer's positivity
-		// requirement (P1-1).
-		leases: lease.NewManager(lease.Options{
-			DefaultTTL: time.Duration(cfg.InputLease.DefaultTTLSecs) * time.Second,
-			MaxTTL:     time.Duration(cfg.InputLease.MaxTTLSecs) * time.Second,
-			MaxWait:    time.Duration(cfg.InputLease.MaxWaitSecs) * time.Second,
-		}),
+		now: time.Now,
 	}
+	// The configured seconds become durations; NewManager normalizes
+	// non-positive values to its package defaults, matching the config
+	// layer's positivity requirement (P1-1). NewTimer stays nil: the
+	// Manager falls back to time.NewTimer.
+	s.leases = lease.NewManager(lease.Options{
+		DefaultTTL: time.Duration(cfg.InputLease.DefaultTTLSecs) * time.Second,
+		MaxTTL:     time.Duration(cfg.InputLease.MaxTTLSecs) * time.Second,
+		MaxWait:    time.Duration(cfg.InputLease.MaxWaitSecs) * time.Second,
+		// Through an indirection, so the Manager and the lease tools
+		// always read the same field: swapping s.now moves both clocks.
+		Now: func() time.Time { return s.now() },
+	})
 
 	s.mcpS = server.NewMCPServer(
 		"hermes-browser",

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -21,6 +22,13 @@ import (
 // Manager API, and resolve the caller identity through sessionID(ctx)
 // (§3.2): a non-empty lease_id argument is a bearer token and wins,
 // otherwise the MCP session identity is used.
+//
+// mcp-go does not validate arguments against the tool schema (that is
+// opt-in and off here), so every argument is checked by the handler: a
+// value of the wrong type is reported as "Error: …" instead of being
+// silently dropped — a dropped wait_s would turn a blocking call into a
+// non-blocking one, and a dropped lease_id would silently switch a token
+// check to a session check.
 
 var inputLeaseAcquireTool = mcplib.NewTool("input_lease_acquire",
 	mcplib.WithDescription("Acquire the exclusive foreground-input lease: the right to drive the keyboard, mouse and visible tabs (switch_tab, new_tab, unlocked navigate, OS-level typing like xdotool, screenshots that need the visible tab). Read-only and background tools (get_content, click, type, execute_js, get_field_state, list_tabs, ...) are NOT affected — do not acquire for those. You MUST release the lease with input_lease_release as soon as your input sequence ends; it also expires on its own after ttl_s. If someone else holds it, the call blocks up to wait_s (clamped by the server's max_wait_s, 30s by default) and then fails with LEASE_HELD including the current holder — wait longer by looping calls yourself instead of raising wait_s. Save the lease_id from the response: it authorizes input_lease_renew / input_lease_release from any session."),
@@ -91,16 +99,29 @@ type leaseStatusResult struct {
 func (s *Server) handleInputLeaseAcquire(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
 
-	holder, _ := args["holder"].(string)
-	purpose, _ := args["purpose"].(string)
-	var ttlSecs, waitSecs int
-	if v, ok := args["ttl_s"].(float64); ok {
-		ttlSecs = int(v)
+	holder, err := leaseArgString(args, "holder")
+	if err != nil {
+		return leaseToolErr(err)
 	}
-	if v, ok := args["wait_s"].(float64); ok {
-		waitSecs = int(v)
+	// Trimmed so a blank name cannot be registered: status and LEASE_HELD
+	// must be able to tell who drives the foreground.
+	holder = strings.TrimSpace(holder)
+	purpose, err := leaseArgString(args, "purpose")
+	if err != nil {
+		return leaseToolErr(err)
+	}
+	ttlSecs, err := leaseArgSeconds(args, "ttl_s")
+	if err != nil {
+		return leaseToolErr(err)
+	}
+	waitSecs, err := leaseArgSeconds(args, "wait_s")
+	if err != nil {
+		return leaseToolErr(err)
 	}
 
+	// The lease package owns every clamp (TTL to 10s..max, wait to
+	// 0..max_wait_s) and the holder-must-not-be-empty rule; see
+	// leaseArgSeconds for why the conversion itself happens here.
 	l, err := s.leases.Acquire(ctx, holder, purpose, sessionID(ctx), ttlSecs, waitSecs)
 	if err != nil {
 		return leaseToolResultError(err), nil
@@ -108,30 +129,36 @@ func (s *Server) handleInputLeaseAcquire(ctx context.Context, req mcplib.CallToo
 	return mcplib.NewToolResultText(leaseToolJSON(leaseAcquireResult{
 		LeaseID:    l.ID,
 		Holder:     l.Holder,
-		ExpiresInS: leaseSecsUntil(l.ExpiresAt),
+		ExpiresInS: s.leaseSecsUntil(l.ExpiresAt),
 	})), nil
 }
 
 func (s *Server) handleInputLeaseRenew(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
 
-	var ttlSecs int
-	if v, ok := args["ttl_s"].(float64); ok {
-		ttlSecs = int(v)
+	ttlSecs, err := leaseArgSeconds(args, "ttl_s")
+	if err != nil {
+		return leaseToolErr(err)
 	}
-	leaseID, _ := args["lease_id"].(string)
+	leaseID, err := leaseArgString(args, "lease_id")
+	if err != nil {
+		return leaseToolErr(err)
+	}
 
 	l, err := s.leases.Renew(ctx, leaseID, sessionID(ctx), ttlSecs)
 	if err != nil {
 		return leaseToolResultError(err), nil
 	}
 	return mcplib.NewToolResultText(leaseToolJSON(leaseRenewResult{
-		ExpiresInS: leaseSecsUntil(l.ExpiresAt),
+		ExpiresInS: s.leaseSecsUntil(l.ExpiresAt),
 	})), nil
 }
 
 func (s *Server) handleInputLeaseRelease(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-	leaseID, _ := req.GetArguments()["lease_id"].(string)
+	leaseID, err := leaseArgString(req.GetArguments(), "lease_id")
+	if err != nil {
+		return leaseToolErr(err)
+	}
 
 	if err := s.leases.Release(leaseID, sessionID(ctx)); err != nil {
 		return leaseToolResultError(err), nil
@@ -142,8 +169,10 @@ func (s *Server) handleInputLeaseRelease(ctx context.Context, req mcplib.CallToo
 func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	st := s.leases.Status(sessionID(ctx))
 
+	// A free lease comes back as the zero Status (lease.Manager.Status),
+	// so its zero AcquiredAt renders as "".
 	acquiredAt := ""
-	if st.Held && !st.AcquiredAt.IsZero() {
+	if !st.AcquiredAt.IsZero() {
 		acquiredAt = st.AcquiredAt.Format(time.RFC3339)
 	}
 	return mcplib.NewToolResultText(leaseToolJSON(leaseStatusResult{
@@ -156,7 +185,92 @@ func (s *Server) handleInputLeaseStatus(ctx context.Context, req mcplib.CallTool
 	})), nil
 }
 
-// Helpers ---------------------------------------------------------------------
+// Argument helpers ------------------------------------------------------------
+
+// leaseArgString reads a string argument. An absent argument and JSON null
+// both mean "not given" (empty). Any other non-string value is an error:
+// dropping it would let a wrong-typed lease_id fall through to the session
+// check (§3.2: a given lease_id is validated as a token, nothing else).
+func leaseArgString(args map[string]any, name string) (string, error) {
+	v, ok := args[name]
+	if !ok || v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string, got %s", name, leaseArgTypeName(v))
+	}
+	return s, nil
+}
+
+// leaseArgSeconds reads a whole-seconds argument (ttl_s, wait_s) as the int
+// the lease package takes. It only converts; the clamping to the configured
+// ranges stays in internal/lease.
+//
+// Three things a bare int(v) would get wrong:
+//   - a non-number is reported, not silently read as 0 ("ttl_s": "60" must
+//     not become the default TTL);
+//   - the value is rounded to the nearest second first, so a fraction
+//     behaves the same way on every platform and a positive fraction never
+//     truncates to 0 (the default TTL) or to "do not wait";
+//   - it saturates before the int conversion: converting an out-of-range
+//     float to int is implementation-defined in Go (amd64 yields the most
+//     negative int, arm64 the largest), which would turn 1e308 into the
+//     default TTL on one arch and into the maximum on another. Saturated to
+//     MaxInt32 the lease package clamps it to the configured maximum.
+func leaseArgSeconds(args map[string]any, name string) (int, error) {
+	v, ok := args[name]
+	if !ok || v == nil {
+		return 0, nil
+	}
+	var f float64
+	switch n := v.(type) {
+	case float64: // what encoding/json produces for every JSON number
+		f = n
+	case json.Number: // a decoder using UseNumber; still a number
+		var err error
+		if f, err = n.Float64(); err != nil {
+			return 0, fmt.Errorf("%s must be a number of seconds, got %q", name, n.String())
+		}
+	default:
+		return 0, fmt.Errorf("%s must be a number of seconds, got %s", name, leaseArgTypeName(v))
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("%s must be a finite number of seconds", name)
+	}
+	f = math.Round(f)
+	if f > math.MaxInt32 {
+		f = math.MaxInt32
+	} else if f < math.MinInt32 {
+		f = math.MinInt32
+	}
+	return int(f), nil
+}
+
+// leaseArgTypeName names a JSON value's type for argument errors.
+func leaseArgTypeName(v any) string {
+	switch v.(type) {
+	case bool:
+		return "a boolean"
+	case string:
+		return "a string"
+	case float64, json.Number:
+		return "a number"
+	case []any:
+		return "an array"
+	case map[string]any:
+		return "an object"
+	}
+	return fmt.Sprintf("%T", v)
+}
+
+// Result helpers ---------------------------------------------------------------
+
+// leaseToolErr renders a plain failure as "Error: …" tool text with a nil
+// Go error, like every other failure in this package.
+func leaseToolErr(err error) (*mcplib.CallToolResult, error) {
+	return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+}
 
 // leaseToolResultError maps an internal/lease error to the tool-text error
 // conventions (§3.3): LEASE_HELD carries the current holder's registration
@@ -195,15 +309,18 @@ func leaseToolJSON(v any) string {
 
 // leaseSecsUntil converts an absolute expiry into whole remaining seconds,
 // rounded up and floored at 0 — the same rounding internal/lease uses for
-// its ExpiresInSecs, so every expires_in_s these tools report agrees.
-func leaseSecsUntil(until time.Time) int {
-	d := time.Until(until)
+// its ExpiresInSecs, so every expires_in_s these tools report agrees. It
+// reads the server clock (s.now), which is also the lease Manager's clock:
+// computing against a different clock would let acquire's answer disagree
+// with status.
+func (s *Server) leaseSecsUntil(until time.Time) int {
+	d := until.Sub(s.now())
 	if d <= 0 {
 		return 0
 	}
-	secs := int(d / time.Second)
+	secs := d / time.Second
 	if d%time.Second != 0 {
 		secs++
 	}
-	return secs
+	return int(secs)
 }
