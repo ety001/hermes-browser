@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"sync"
+	"time"
 
 	"github.com/ety001/hermes-browser/internal/config"
+	"github.com/ety001/hermes-browser/internal/lease"
 	"github.com/ety001/hermes-browser/internal/ws"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -13,6 +15,18 @@ type Server struct {
 	cfg  *config.Config
 	hub  *ws.Hub
 	mcpS *server.MCPServer
+
+	// leases serializes foreground input between drivers
+	// (docs/PLAN-INPUT-LEASE.md §3.1). It is pure server-side state:
+	// the input_lease_* tools (lease_tools.go) never touch the extension.
+	leases *lease.Manager
+
+	// now is the clock the lease Manager judges expiry on and the lease
+	// tools compute expires_in_s on — one field for both (the Manager
+	// reads it through an indirection in NewServer), so a tool's answer can
+	// never disagree with the Manager. time.Now in production; tests swap it
+	// for a frozen clock before the server is used (freezeLeaseClock).
+	now func() time.Time
 
 	// mu guards the tab-tracking state below. MCP handlers run
 	// concurrently (one goroutine per tool call) and share these fields,
@@ -28,7 +42,20 @@ func NewServer(cfg *config.Config, hub *ws.Hub) *Server {
 	s := &Server{
 		cfg: cfg,
 		hub: hub,
+		now: time.Now,
 	}
+	// The configured seconds become durations; NewManager normalizes
+	// non-positive values to its package defaults, matching the config
+	// layer's positivity requirement (P1-1). NewTimer stays nil: the
+	// Manager falls back to time.NewTimer.
+	s.leases = lease.NewManager(lease.Options{
+		DefaultTTL: time.Duration(cfg.InputLease.DefaultTTLSecs) * time.Second,
+		MaxTTL:     time.Duration(cfg.InputLease.MaxTTLSecs) * time.Second,
+		MaxWait:    time.Duration(cfg.InputLease.MaxWaitSecs) * time.Second,
+		// Through an indirection, so the Manager and the lease tools
+		// always read the same field: swapping s.now moves both clocks.
+		Now: func() time.Time { return s.now() },
+	})
 
 	s.mcpS = server.NewMCPServer(
 		"hermes-browser",
@@ -188,4 +215,11 @@ func (s *Server) registerTools() {
 	s.mcpS.AddTool(selectOptionTool, s.handleSelectOption)
 	s.mcpS.AddTool(lockTabTool, s.handleLockTab)
 	s.mcpS.AddTool(unlockTabTool, s.handleUnlockTab)
+
+	// Input-lease tools (lease_tools.go): pure server-side state, no
+	// WebSocket round trips, usable while the extension is disconnected.
+	s.mcpS.AddTool(inputLeaseAcquireTool, s.handleInputLeaseAcquire)
+	s.mcpS.AddTool(inputLeaseRenewTool, s.handleInputLeaseRenew)
+	s.mcpS.AddTool(inputLeaseReleaseTool, s.handleInputLeaseRelease)
+	s.mcpS.AddTool(inputLeaseStatusTool, s.handleInputLeaseStatus)
 }
