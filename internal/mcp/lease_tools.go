@@ -29,9 +29,15 @@ import (
 // silently dropped — a dropped wait_s would turn a blocking call into a
 // non-blocking one, and a dropped lease_id would silently switch a token
 // check to a session check.
+//
+// The descriptions are written for LLM agents and follow §2.3 / §3.5 /
+// §3.6: they list what the lease covers and what it does not touch, the
+// release duty, the single-call wait cap (I7) and the lease_id token, and
+// they say plainly that the lease is cooperative — no mode enforces it on
+// foreground tools until P2 lands.
 
 var inputLeaseAcquireTool = mcplib.NewTool("input_lease_acquire",
-	mcplib.WithDescription("Acquire the exclusive foreground-input lease: the right to drive the keyboard, mouse and visible tabs (switch_tab, new_tab, unlocked navigate, OS-level typing like xdotool, screenshots that need the visible tab). Read-only and background tools (get_content, click, type, execute_js, get_field_state, list_tabs, ...) are NOT affected — do not acquire for those. You MUST release the lease with input_lease_release as soon as your input sequence ends; it also expires on its own after ttl_s. If someone else holds it, the call blocks up to wait_s (clamped by the server's max_wait_s, 30s by default) and then fails with LEASE_HELD including the current holder — wait longer by looping calls yourself instead of raising wait_s. Save the lease_id from the response: it authorizes input_lease_renew / input_lease_release from any session."),
+	mcplib.WithDescription("Acquire the exclusive foreground-input lease: the mutual exclusion between drivers for the keyboard focus, mouse pointer and visible tab. Acquire it before foreground-changing work — switch_tab, new_tab, navigate on an unlocked tab, close_tab of the visible tab, or OS-level input outside this server (xdotool, crossdesk) — and hold it only for that write sequence. Read-only and background tools (screenshot, list_tabs, get_cookies, get_content, get_field_state, click, type, execute_js, ...) never need it: do not acquire for those. The lease is cooperative — this server does not (yet) refuse foreground tools to non-holders; it only coordinates drivers that check it. You MUST release the lease with input_lease_release as soon as your input sequence ends; otherwise it expires on its own after ttl_s. If someone else holds it, the call blocks up to wait_s (capped by the server's max_wait_s, 30s by default) and then fails with LEASE_HELD naming the current holder. To wait longer, loop the call yourself instead of raising wait_s. Save the lease_id from the response: it authorizes input_lease_renew / input_lease_release from any session."),
 	mcplib.WithString("holder",
 		mcplib.Description("Human-readable name of whoever drives the foreground (e.g. aws-sso-auth, gemini-brainstorm)"),
 		mcplib.Required(),
@@ -40,17 +46,17 @@ var inputLeaseAcquireTool = mcplib.NewTool("input_lease_acquire",
 		mcplib.Description("What the lease is for; shown to other agents in status and LEASE_HELD errors"),
 	),
 	mcplib.WithNumber("ttl_s",
-		mcplib.Description("Lease duration in seconds; omitted or 0 uses the configured default (120s), clamped to the server's max (600s)"),
+		mcplib.Description("Lease duration in whole seconds (rounded to the nearest second); omitted or 0 uses the configured default (120s); clamped to 10s..max_ttl_s (600s by default)"),
 	),
 	mcplib.WithNumber("wait_s",
-		mcplib.Description("Seconds to block waiting for a free lease; 0 fails immediately with LEASE_HELD. Single-call cap is max_wait_s (30s by default) — loop instead for longer waits"),
+		mcplib.Description("Seconds to block waiting for a free lease (rounded to the nearest second); 0 fails immediately with LEASE_HELD. Single-call cap is max_wait_s (30s by default) — loop instead for longer waits"),
 	),
 )
 
 var inputLeaseRenewTool = mcplib.NewTool("input_lease_renew",
-	mcplib.WithDescription("Extend the foreground-input lease you hold: its expiry moves to now+ttl_s (omitted or 0 = configured default TTL, clamped to the server's max). Pass the lease_id returned by input_lease_acquire when calling from a session other than the one that acquired it (token auth); otherwise your MCP session authorizes the call. Fails with LEASE_NOT_OWNER when the lease expired, was released or was taken by someone else — re-acquire then."),
+	mcplib.WithDescription("Extend the foreground-input lease you hold: its expiry moves to now+ttl_s (omitted or 0 = configured default TTL, clamped to 10s..max_ttl_s, 600s by default). Pass the lease_id returned by input_lease_acquire when calling from a session other than the one that acquired it (token auth); otherwise your MCP session authorizes the call. Fails with LEASE_NOT_OWNER when the lease expired, was released or was taken by someone else — re-acquire then."),
 	mcplib.WithNumber("ttl_s",
-		mcplib.Description("New lease duration in seconds; omitted or 0 uses the configured default"),
+		mcplib.Description("New lease duration in whole seconds (rounded to the nearest second); omitted or 0 uses the configured default"),
 	),
 	mcplib.WithString("lease_id",
 		mcplib.Description("Token from input_lease_acquire; required only when renewing from a different session than the acquirer's"),
@@ -58,7 +64,7 @@ var inputLeaseRenewTool = mcplib.NewTool("input_lease_renew",
 )
 
 var inputLeaseReleaseTool = mcplib.NewTool("input_lease_release",
-	mcplib.WithDescription("Release the foreground-input lease when your input sequence is done — always do this; other agents are blocked while you hold it. Pass the lease_id returned by input_lease_acquire when calling from a session other than the one that acquired it (token auth); otherwise your MCP session authorizes the call. Fails with LEASE_NOT_OWNER when you are not the holder."),
+	mcplib.WithDescription("Release the foreground-input lease when your input sequence is done — always do this; other drivers wait while you hold it. Pass the lease_id returned by input_lease_acquire when calling from a session other than the one that acquired it (token auth); otherwise your MCP session authorizes the call. Fails with LEASE_NOT_OWNER when you are not the holder."),
 	mcplib.WithString("lease_id",
 		mcplib.Description("Token from input_lease_acquire; required only when releasing from a different session than the acquirer's"),
 	),
