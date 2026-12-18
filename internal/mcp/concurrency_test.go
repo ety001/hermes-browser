@@ -5,14 +5,20 @@ package mcp
 // lastTabID through the mutex-guarded accessors on server.go. These tests
 // hammer the handlers concurrently so `go test -race` pins the invariant
 // "no data race on the tab state, no lost invariant under interleaving".
+//
+// Worker goroutines never call t.Fatal / FailNow (only valid on the test
+// goroutine): they record failures in a failureRecorder or write their own
+// slot, and the test goroutine reports after the join.
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ety001/hermes-browser/internal/ws"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -20,13 +26,15 @@ const (
 	// Goroutine count for the deterministic TAB_LOCKED rejection phase
 	// (plan requires >= 32).
 	concurrencyRejectionGoroutines = 48
-	// Size of the free-for-all phase (plan requires >= 32 goroutines and
-	// 1-2s runtime; 64 goroutines x 40 iterations of fail-fast handlers
-	// finish in milliseconds, so no real sleeps are used).
+	// Size of the free-for-all phase (plan requires >= 32 goroutines).
+	// Every handler fails fast without a connected extension, so 64
+	// goroutines x 40 iterations finish in milliseconds: no real sleeps are
+	// involved.
 	concurrencyMixedGoroutines = 64
 	concurrencyMixedIterations = 40
-	// Bounds each phase's WaitGroup join so a regression that deadlocks
-	// fails the test instead of hanging CI.
+	// Bounds every WaitGroup join and every handler / accessor call made
+	// from the test goroutine, so a regression that deadlocks the tab-state
+	// mutex fails the test instead of hanging CI.
 	concurrencyJoinTimeout = 10 * time.Second
 	// lock_tab ids used by the mixed phase: goroutine gi locks
 	// concurrencyLockIDBase + gi%concurrencyLockIDSpan. The final-state
@@ -35,20 +43,31 @@ const (
 	concurrencyLockIDSpan = 24
 )
 
-// joinGoroutines waits for wg, failing the test with a timeout instead of
-// hanging forever if a phase deadlocks.
-func joinGoroutines(t *testing.T, wg *sync.WaitGroup, phase string) {
+// boundedCall runs fn on its own goroutine and fails the test when it has not
+// returned within concurrencyJoinTimeout. It wraps every WaitGroup join and
+// every handler / accessor call made from the test goroutine, so a regression
+// that deadlocks the tab-state mutex (s.mu is not re-entrant) fails the test
+// in seconds instead of hanging until go test's package-wide timeout (10
+// minutes by default). A stuck goroutine cannot be stopped: it is leaked and
+// the binary still exits once the remaining tests are done. fn must not use t.
+func boundedCall(t *testing.T, what string, fn func()) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
-		wg.Wait()
-		close(done)
+		defer close(done)
+		fn()
 	}()
 	select {
 	case <-done:
 	case <-time.After(concurrencyJoinTimeout):
-		t.Fatalf("%s: goroutines did not finish within %v (deadlock?)", phase, concurrencyJoinTimeout)
+		t.Fatalf("%s did not return within %v (deadlock?)", what, concurrencyJoinTimeout)
 	}
+}
+
+// joinGoroutines waits for wg under the deadlock bound of boundedCall.
+func joinGoroutines(t *testing.T, wg *sync.WaitGroup, phase string) {
+	t.Helper()
+	boundedCall(t, phase+" goroutines", wg.Wait)
 }
 
 // failureRecorder collects worker-goroutine failures so they can be reported
@@ -63,6 +82,15 @@ func (f *failureRecorder) add(format string, args ...any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.msg = append(f.msg, fmt.Sprintf(format, args...))
+}
+
+// recoverPanic turns a worker panic into a recorded failure instead of a
+// crashed test binary. Register it after the WaitGroup Done defer (defers run
+// last-in-first-out) so a panicking worker still signals Done.
+func (f *failureRecorder) recoverPanic(worker int) {
+	if r := recover(); r != nil {
+		f.add("worker %d panicked: %v", worker, r)
+	}
 }
 
 func (f *failureRecorder) report(t *testing.T) {
@@ -97,20 +125,28 @@ func TestConcurrentNewTabRejection(t *testing.T) {
 
 	// Hold the lock for the entire phase: the goroutines are all in place
 	// behind the ready/start barrier before it is ever released.
-	lockRes, err := s.handleLockTab(nil, mcplib.CallToolRequest{
-		Params: mcplib.CallToolParams{
-			Name:      "lock_tab",
-			Arguments: map[string]any{"tab_id": float64(7)},
-		},
+	var (
+		lockRes *mcplib.CallToolResult
+		lockErr error
+		locked  int
+	)
+	boundedCall(t, "lock_tab", func() {
+		lockRes, lockErr = s.handleLockTab(nil, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{
+				Name:      "lock_tab",
+				Arguments: map[string]any{"tab_id": float64(7)},
+			},
+		})
+		locked = s.lockedTab()
 	})
-	if err != nil {
-		t.Fatalf("handleLockTab unexpected error: %v", err)
+	if lockErr != nil {
+		t.Fatalf("handleLockTab unexpected error: %v", lockErr)
 	}
 	if text, ok := resultText(lockRes); !ok || !strings.Contains(text, "Tab locked: 7") {
 		t.Fatalf("handleLockTab did not lock tab 7, got result %v", lockRes)
 	}
-	if got := s.lockedTab(); got != 7 {
-		t.Fatalf("lockedTab() = %d, want 7 before the concurrent phase", got)
+	if locked != 7 {
+		t.Fatalf("lockedTab() = %d, want 7 before the concurrent phase", locked)
 	}
 
 	req := mcplib.CallToolRequest{
@@ -132,6 +168,7 @@ func TestConcurrentNewTabRejection(t *testing.T) {
 	for i := 0; i < concurrencyRejectionGoroutines; i++ {
 		go func(slot int) {
 			defer doneWG.Done()
+			defer fail.recoverPanic(slot)
 			readyWG.Done()
 			<-start
 			res, err := s.handleNewTab(nil, req)
@@ -162,17 +199,25 @@ func TestConcurrentNewTabRejection(t *testing.T) {
 	fail.report(t)
 
 	// Unlock and confirm the lock is fully cleared afterwards.
-	unlockRes, err := s.handleUnlockTab(nil, mcplib.CallToolRequest{
-		Params: mcplib.CallToolParams{Name: "unlock_tab"},
+	var (
+		unlockRes *mcplib.CallToolResult
+		unlockErr error
+		lockedNow int
+	)
+	boundedCall(t, "unlock_tab", func() {
+		unlockRes, unlockErr = s.handleUnlockTab(nil, mcplib.CallToolRequest{
+			Params: mcplib.CallToolParams{Name: "unlock_tab"},
+		})
+		lockedNow = s.lockedTab()
 	})
-	if err != nil {
-		t.Fatalf("handleUnlockTab unexpected error: %v", err)
+	if unlockErr != nil {
+		t.Fatalf("handleUnlockTab unexpected error: %v", unlockErr)
 	}
 	if text, ok := resultText(unlockRes); !ok || !strings.Contains(text, "Tab unlocked") {
 		t.Errorf("handleUnlockTab text = %q, want a Tab unlocked confirmation", text)
 	}
-	if got := s.lockedTab(); got != 0 {
-		t.Errorf("lockedTab() after unlock = %d, want 0", got)
+	if lockedNow != 0 {
+		t.Errorf("lockedTab() after unlock = %d, want 0", lockedNow)
 	}
 }
 
@@ -181,7 +226,8 @@ func TestConcurrentNewTabRejection(t *testing.T) {
 // unlock_tab, new_tab, navigate, getActiveTabID and direct
 // setLastTab/lastTab traffic, all concurrently, under -race. Whatever the
 // interleaving, every handler must return a non-nil result without
-// panicking, and the final state must stay sane.
+// panicking, and the final state must stay sane. No assertion depends on a
+// particular interleaving taking place.
 func TestConcurrentHandlerMixedTraffic(t *testing.T) {
 	s := newTestServer()
 
@@ -193,11 +239,7 @@ func TestConcurrentHandlerMixedTraffic(t *testing.T) {
 	for gi := 0; gi < concurrencyMixedGoroutines; gi++ {
 		go func(gi int) {
 			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					fail.add("goroutine %d panicked: %v", gi, r)
-				}
-			}()
+			defer fail.recoverPanic(gi)
 
 			lockID := float64(concurrencyLockIDBase + gi%concurrencyLockIDSpan)
 			for iter := 0; iter < concurrencyMixedIterations; iter++ {
@@ -255,10 +297,17 @@ func TestConcurrentHandlerMixedTraffic(t *testing.T) {
 						// 0 is a valid explicit answer, exercised too.
 						args = map[string]any{"tab_id": float64(iter % 3)}
 					}
-					// The error return is legitimate without a connected
-					// extension (active-tab fallback); only a panic
-					// matters here, caught by the deferred recover.
-					_, _ = s.getActiveTabID(args)
+					// Two legal outcomes under any interleaving: resolved
+					// locally from the lock / explicit id / last tab (no
+					// error), or the active-tab fallback, which fails fast
+					// with ErrNoExtensionConnected because no extension is
+					// connected. Anything else is a regression.
+					id, err := s.getActiveTabID(args)
+					if err != nil && !errors.Is(err, ws.ErrNoExtensionConnected) {
+						fail.add("getActiveTabID(gi=%d) returned unexpected error: %v", gi, err)
+					} else if err == nil && id < 0 {
+						fail.add("getActiveTabID(gi=%d) = %d, want >= 0", gi, id)
+					}
 				case 5: // direct accessor traffic on lastTab
 					s.setLastTab(gi + 1)
 					if got := s.lastTab(); got < 0 {
@@ -272,15 +321,21 @@ func TestConcurrentHandlerMixedTraffic(t *testing.T) {
 	joinGoroutines(t, &wg, "mixed-traffic phase")
 
 	// Final state: whatever the interleaving, the lock is either cleared
-	// (the last op was unlock_tab) or one of the ids the workers locked.
-	locked := s.lockedTab()
+	// (the last op was unlock_tab) or one of the ids the workers locked;
+	// lastTab is 0 or one of the 1..N values written by the workers (the
+	// handlers cannot set it without an extension).
+	var locked, last int
+	boundedCall(t, "final tab-state read", func() {
+		locked = s.lockedTab()
+		last = s.lastTab()
+	})
 	if locked != 0 &&
 		(locked < concurrencyLockIDBase || locked >= concurrencyLockIDBase+concurrencyLockIDSpan) {
 		t.Errorf("lockedTab() = %d, want 0 or a used lock id in [%d,%d)",
 			locked, concurrencyLockIDBase, concurrencyLockIDBase+concurrencyLockIDSpan)
 	}
-	if got := s.lastTab(); got < 0 {
-		t.Errorf("lastTab() = %d, want >= 0", got)
+	if last < 0 || last > concurrencyMixedGoroutines {
+		t.Errorf("lastTab() = %d, want 0 or a value in [1,%d]", last, concurrencyMixedGoroutines)
 	}
 	fail.report(t)
 }
