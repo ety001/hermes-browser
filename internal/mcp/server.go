@@ -1,6 +1,8 @@
 package mcp
 
 import (
+	"sync"
+
 	"github.com/ety001/hermes-browser/internal/config"
 	"github.com/ety001/hermes-browser/internal/ws"
 	"github.com/mark3labs/mcp-go/server"
@@ -8,10 +10,16 @@ import (
 
 // Server wraps the MCP server and provides browser control tools.
 type Server struct {
-	cfg      *config.Config
-	hub      *ws.Hub
-	mcpS     *server.MCPServer
-	lastTabID int  // last tab created/opened by navigate or new_tab
+	cfg  *config.Config
+	hub  *ws.Hub
+	mcpS *server.MCPServer
+
+	// mu guards the tab-tracking state below. MCP handlers run
+	// concurrently (one goroutine per tool call) and share these fields,
+	// so every access goes through the mutex-guarded accessors in this
+	// file — never touch the fields directly.
+	mu          sync.Mutex
+	lastTabID   int // last tab created/opened by navigate or new_tab
 	lockedTabID int // when non-zero, ALL operations are confined to this tab
 }
 
@@ -42,23 +50,95 @@ func (s *Server) IsExtensionConnected() bool {
 	return s.hub.HasClient()
 }
 
+// Tab-state accessors.
+//
+// lastTabID / lockedTabID are shared mutable state used by concurrent MCP
+// handlers (every tool call runs in its own goroutine), so all reads and
+// writes go through these mutex-guarded helpers. Compound
+// "check one value, then assign another" decisions use withTabState so the
+// check and the assignment happen inside one critical section and cannot
+// interleave with another handler's.
+
+// lockedTab returns the currently locked tab ID (0 = no lock active).
+func (s *Server) lockedTab() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lockedTabID
+}
+
+// setLockedTab pins all operations to tab id (0 releases the lock).
+func (s *Server) setLockedTab(id int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lockedTabID = id
+}
+
+// lastTab returns the tab created by the most recent navigate/new_tab
+// (0 = none remembered).
+func (s *Server) lastTab() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastTabID
+}
+
+// setLastTab records the tab created by the most recent navigate/new_tab.
+func (s *Server) setLastTab(id int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastTabID = id
+}
+
+// withTabState runs fn while holding the tab-state mutex: fn receives the
+// current (locked, last) pair and returns the new pair, which is stored
+// before the mutex is released. Use it for compound read-decide-write logic
+// (e.g. unlock_tab's "remember previous, then clear") so the check and the
+// assignment cannot interleave with another handler's. Keep fn free of
+// blocking work (no extension round trips) — hold the mutex only for
+// in-memory state transitions. fn must not call the accessors above or
+// withTabState itself: s.mu is not re-entrant, so doing so deadlocks.
+func (s *Server) withTabState(fn func(locked, last int) (int, int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	newLocked, newLast := fn(s.lockedTabID, s.lastTabID)
+	s.lockedTabID, s.lastTabID = newLocked, newLast
+}
+
 // getActiveTabID resolves the target tab ID from request arguments.
 // Priority: tab lock > explicit tab_id arg > lastTabID (from navigate/new_tab) > active tab.
 func (s *Server) getActiveTabID(args map[string]any) (int, error) {
-	// Tab lock wins over everything: all operations stay confined.
-	if s.lockedTabID != 0 {
-		return s.lockedTabID, nil
-	}
-
-	if tabID, ok := args["tab_id"]; ok {
-		if id, ok := tabID.(float64); ok {
-			return int(id), nil
+	// Decide between lock / explicit arg / last tab inside one withTabState
+	// critical section: the priority chain reads two shared fields and must
+	// not observe a torn lock/last pair. The blocking extension fallback
+	// below runs without holding s.mu.
+	//
+	// found records that one of the three local rules produced an answer.
+	// It is tracked separately from the value because an explicit tab_id of
+	// 0 is an answer too: the handler forwards it and the Extension decides
+	// what tab 0 means (close_tab → active tab, execute_js → NO_TAB). It
+	// must not be replaced by lastTab or by the active-tab query, which
+	// would silently retarget the call.
+	var tabID int
+	var found bool
+	s.withTabState(func(locked, last int) (int, int) {
+		// Tab lock wins over everything: all operations stay confined.
+		if locked != 0 {
+			tabID, found = locked, true
+			return locked, last
 		}
-	}
 
-	// Use the tab opened by the most recent navigate/new_tab call
-	if s.lastTabID != 0 {
-		return s.lastTabID, nil
+		if arg, ok := args["tab_id"].(float64); ok {
+			tabID, found = int(arg), true
+			return locked, last
+		}
+
+		// Use the tab opened by the most recent navigate/new_tab call
+		if last != 0 {
+			tabID, found = last, true
+		}
+		return locked, last
+	})
+	if found {
+		return tabID, nil
 	}
 
 	// Fallback: query the active tab from the Extension

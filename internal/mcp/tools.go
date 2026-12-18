@@ -248,9 +248,10 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 		params["timeout"] = timeout
 	}
 
-	if s.lockedTabID != 0 {
+	locked := s.lockedTab()
+	if locked != 0 {
 		params["wait_until"] = waitUntil
-		resp, err := s.hub.SendCommand("navigate", params, s.lockedTabID)
+		resp, err := s.hub.SendCommand("navigate", params, locked)
 		if err != nil {
 			if isNoExtensionError(err) {
 				return mcplib.NewToolResultText("Error: Chrome Extension is not connected. Please check if the Hermes Browser extension is running."), nil
@@ -263,7 +264,7 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 		data, _ := resp.Data.(map[string]any)
 		urlStr, _ := data["url"].(string)
 		title, _ := data["title"].(string)
-		return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (locked tab %d)\nTitle: %s", urlStr, s.lockedTabID, title)), nil
+		return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (locked tab %d)\nTitle: %s", urlStr, locked, title)), nil
 	}
 
 	resp, err := s.hub.SendCommand("new_tab", params, 0)
@@ -283,7 +284,7 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 	title, _ := data["title"].(string)
 	tabID, _ := data["tab_id"].(float64)
 	if tabID > 0 {
-		s.lastTabID = int(tabID) // remember for subsequent ops
+		s.setLastTab(int(tabID)) // remember for subsequent ops
 		return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (new tab %d)\nTitle: %s", urlStr, int(tabID), title)), nil
 	}
 	return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s\nTitle: %s", urlStr, title)), nil
@@ -729,10 +730,11 @@ func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) 
 
 	// Explicit tab_id from the agent
 	if tabID, ok := args["tab_id"].(float64); ok && tabID > 0 {
-		s.lockedTabID = int(tabID)
+		id := int(tabID)
+		s.setLockedTab(id)
 		// Sync the extension's local lock state (best-effort).
-		_, _ = s.hub.SendCommand("lock_tab", map[string]any{"tab_id": float64(s.lockedTabID)}, 0)
-		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", s.lockedTabID)), nil
+		_, _ = s.hub.SendCommand("lock_tab", map[string]any{"tab_id": float64(id)}, 0)
+		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", id)), nil
 	}
 
 	// No tab_id: lock the user's currently visible tab (extension resolves it)
@@ -746,18 +748,23 @@ func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) 
 
 	data, _ := resp.Data.(map[string]any)
 	if id, ok := data["tab_id"].(float64); ok && id > 0 {
-		s.lockedTabID = int(id)
+		s.setLockedTab(int(id))
 		title, _ := data["title"].(string)
 		urlStr, _ := data["url"].(string)
-		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d (%s — %s). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", s.lockedTabID, title, urlStr)), nil
+		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d (%s — %s). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", int(id), title, urlStr)), nil
 	}
 	return mcplib.NewToolResultText("Error: extension did not report a locked tab id"), nil
 }
 
 // handleUnlockTab releases the tab lock.
 func (s *Server) handleUnlockTab(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-	previous := s.lockedTabID
-	s.lockedTabID = 0
+	// Read-then-clear must be one critical section: a concurrent lock_tab
+	// between the two writes would otherwise be silently discarded.
+	var previous int
+	s.withTabState(func(locked, last int) (int, int) {
+		previous = locked
+		return 0, last
+	})
 	if previous != 0 {
 		// Inform the extension so its local lock state matches.
 		_, _ = s.hub.SendCommand("unlock_tab", map[string]any{}, 0)
@@ -771,9 +778,9 @@ func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (
 
 	// Tab lock: refuse to spawn tabs — the whole point of the lock is to
 	// stop the agent from opening one tab after another.
-	if s.lockedTabID != 0 {
+	if locked := s.lockedTab(); locked != 0 {
 		return mcplib.NewToolResultText(fmt.Sprintf(
-			"Error [TAB_LOCKED]: Tab lock is active (tab %d). new_tab is disabled — use navigate to load a URL inside the locked tab, or call unlock_tab first.", s.lockedTabID)), nil
+			"Error [TAB_LOCKED]: Tab lock is active (tab %d). new_tab is disabled — use navigate to load a URL inside the locked tab, or call unlock_tab first.", locked)), nil
 	}
 
 	params := map[string]any{}
@@ -793,7 +800,7 @@ func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (
 	// Track the new tab so subsequent ops target it
 	if data, ok := resp.Data.(map[string]any); ok {
 		if tabID, ok := data["tab_id"].(float64); ok && tabID > 0 {
-			s.lastTabID = int(tabID)
+			s.setLastTab(int(tabID))
 		}
 	}
 
