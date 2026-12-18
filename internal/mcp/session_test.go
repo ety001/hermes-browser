@@ -13,6 +13,14 @@ func TestSessionIDWithoutSession(t *testing.T) {
 	}
 }
 
+func TestSessionIDNilContext(t *testing.T) {
+	// Handlers are unit-tested with a nil ctx; that must read as "no
+	// session", not panic inside ClientSessionFromContext.
+	if got := sessionID(nil); got != "" {
+		t.Fatalf("sessionID(nil) = %q, want \"\"", got)
+	}
+}
+
 func TestSessionIDWithInProcessSession(t *testing.T) {
 	session := server.NewInProcessSession("test-session-P0-4", nil)
 	s := newTestServer()
