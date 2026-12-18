@@ -171,6 +171,7 @@ func TestToolOptionalParams(t *testing.T) {
 		{"input_lease_acquire", []string{"purpose", "ttl_s", "wait_s"}},
 		{"input_lease_renew", []string{"ttl_s", "lease_id"}},
 		{"input_lease_release", []string{"lease_id"}},
+		{"input_lease_status", []string{"lease_id"}},
 	}
 
 	for _, tc := range cases {

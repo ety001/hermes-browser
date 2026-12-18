@@ -33,7 +33,7 @@ func TestInputLeaseToolSchema(t *testing.T) {
 			nil,
 		},
 		"input_lease_status": {
-			map[string]string{},
+			map[string]string{"lease_id": "string"},
 			nil,
 		},
 	}
@@ -122,7 +122,7 @@ func TestInputLeaseToolDescriptions(t *testing.T) {
 	}{
 		{"input_lease_renew", []string{"lease_id", "LEASE_NOT_OWNER", "max_ttl_s", "token"}},
 		{"input_lease_release", []string{"lease_id", "LEASE_NOT_OWNER", "token"}},
-		{"input_lease_status", []string{"owner_is_caller", "RFC3339", "Never blocks"}},
+		{"input_lease_status", []string{"owner_is_caller", "RFC3339", "Never blocks", "lease_id", "token"}},
 	} {
 		desc := tools[tc.tool].Tool.Description
 		for _, want := range tc.mustMention {
