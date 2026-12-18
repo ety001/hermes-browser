@@ -83,9 +83,11 @@ as a standalone server, configure server.http.bind in config.yaml.
 // startHTTPServer creates an HTTP server wrapping the MCP StreamableHTTP
 // handler with auth middleware.
 func startHTTPServer(cfg *config.Config, mcpServer *mcp.Server) *http.Server {
-	sseServer := server.NewStreamableHTTPServer(
-		mcpServer.MCPServer(),
-	)
+	// The production transport, built by internal/mcp: the session idle
+	// sweeper is on (mcp.DefaultSessionIdleTTL, 24h — OPERATIONS §5.2 B14),
+	// so clients that never send the session-terminating DELETE no longer
+	// leak one session for the life of the process.
+	sseServer := mcp.NewStreamableHTTPHandler(mcpServer)
 
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", auth.HTTPMiddleware(sseServer, cfg.GetHTTPToken()))
@@ -115,7 +117,11 @@ func startHTTPServer(cfg *config.Config, mcpServer *mcp.Server) *http.Server {
 
 // startStdioServer starts the MCP server in stdio mode.
 func startStdioServer(mcpServer *mcp.Server) {
-	// In stdio mode, create a StreamableHTTP server and use stdio transport
+	// In stdio mode, create a StreamableHTTP server and use stdio transport.
+	// The transport is built and discarded: no handler is mounted, it never
+	// serves a request, so no session can ever be created here — the idle
+	// sweeper (B14) has nothing to reclaim and is deliberately NOT added to
+	// this placeholder call.
 	_ = server.NewStreamableHTTPServer(
 		mcpServer.MCPServer(),
 	)

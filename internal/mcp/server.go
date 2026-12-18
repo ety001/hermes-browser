@@ -71,6 +71,40 @@ func (s *Server) MCPServer() *server.MCPServer {
 	return s.mcpS
 }
 
+// DefaultSessionIdleTTL is the idle TTL the production HTTP transport gives
+// its per-session transport state (docs/OPERATIONS.md §5.2 B14). mcp-go
+// reclaims nothing by default (a zero TTL disables its sweeper), so a client
+// that never sends the session-terminating DELETE — a killed agent, a crash,
+// a client without DELETE support — used to leave one session behind for the
+// life of the server process. 24h sits far above any legitimate client's
+// idle gap between two tool calls.
+const DefaultSessionIdleTTL = 24 * time.Hour
+
+// NewStreamableHTTPHandler creates the production-facing Streamable HTTP
+// transport for s — what cmd/server/main.go mounts behind the auth
+// middleware on /mcp.
+//
+// The session idle sweeper is enabled with DefaultSessionIdleTTL. Sweeping
+// drops the server-side transport state of a session idle longer than the
+// TTL, while the default StatelessGeneratingSessionIdManager keeps accepting
+// its ID (format-only validation): the client's next call succeeds on a
+// fresh ephemeral session and it never has to re-initialize (B14's
+// investigation conclusion). Do NOT pair this with server.WithStateful —
+// that manager marks swept IDs terminated, the next call gets 404, and the
+// mcp-go client surfaces ErrSessionTerminated without ever
+// re-initializing on its own.
+//
+// extra options are applied after the default TTL option, so they can
+// override any of it: tests drive this exact wiring with a short
+// server.WithSessionIdleTTL and a counting server.WithSessionIdManager
+// instead of copying the wiring.
+func NewStreamableHTTPHandler(s *Server, extra ...server.StreamableHTTPOption) *server.StreamableHTTPServer {
+	opts := make([]server.StreamableHTTPOption, 0, len(extra)+1)
+	opts = append(opts, server.WithSessionIdleTTL(DefaultSessionIdleTTL))
+	opts = append(opts, extra...)
+	return server.NewStreamableHTTPServer(s.MCPServer(), opts...)
+}
+
 // IsExtensionConnected returns whether a Chrome Extension is currently
 // connected via WebSocket.
 func (s *Server) IsExtensionConnected() bool {
