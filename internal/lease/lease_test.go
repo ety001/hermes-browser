@@ -928,12 +928,15 @@ func TestErrorTypes(t *testing.T) {
 
 // TestAuthPaths walks §3.2: a session-bound lease is renewed and
 // released by session or by lease_id, a session-less lease only by
-// lease_id, an empty session never matches, and Status decides
-// owner_is_caller by session alone.
+// lease_id, an empty session never matches, and Status is readable by
+// every session while deciding owner_is_caller by session alone.
 func TestAuthPaths(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	m := NewManager(Options{Now: clock.Now, NewTimer: clock.NewTimer})
 	ctx := context.Background()
+
+	// Nothing held yet: every caller sees the zero Status.
+	assertLeaseGone(t, m)
 
 	mustRenew := func(name, leaseID, session string) {
 		t.Helper()
@@ -969,14 +972,17 @@ func TestAuthPaths(t *testing.T) {
 		t.Fatalf("idempotent re-acquire = %+v, %v; want lease %s renewed to %v", again, err, a.ID, start.Add(301*time.Second))
 	}
 
-	if st := m.Status("sess-a"); !st.OwnerIsCaller {
-		t.Fatalf("owner session does not see itself as owner: %+v", st)
-	}
-	if st := m.Status("sess-b"); st.OwnerIsCaller {
-		t.Fatalf("another session sees itself as owner: %+v", st)
-	}
-	if st := m.Status(""); st.OwnerIsCaller {
-		t.Fatalf("a session-less caller sees itself as owner of a session-bound lease: %+v", st)
+	// Status is readable by any session (R5) — alpha's registration
+	// shows through to strangers and to a session-less caller alike —
+	// and only owner_is_caller depends on who is asking.
+	for _, v := range []struct {
+		session string
+		owner   bool
+	}{{"sess-a", true}, {"sess-b", false}, {"", false}} {
+		st := m.Status(v.session)
+		if !st.Held || st.Holder != "alpha" || st.Purpose != "run" || st.OwnerIsCaller != v.owner {
+			t.Fatalf("status as seen by %q = %+v, want alpha's lease readable with owner_is_caller=%v", v.session, st, v.owner)
+		}
 	}
 
 	denied := func(name string, err error) {
@@ -1009,6 +1015,9 @@ func TestAuthPaths(t *testing.T) {
 	if err := m.Release(b.ID, ""); err != nil {
 		t.Fatalf("release by token: %v", err)
 	}
+	// Released: back to the zero Status for every caller.
+	assertLeaseGone(t, m)
+	clock.assertNoArmedTimers(t)
 }
 
 // TestConcurrentAcquireExactlyOneWins is the P1-3 DoD: 64 goroutines
