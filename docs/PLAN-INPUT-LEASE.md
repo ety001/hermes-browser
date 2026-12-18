@@ -180,6 +180,8 @@ input_lease:
 
 环境变量：`HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`。
 
+加载语义（P1-1 已落地，`internal/config`）：文件里没写的字段——包括整个 `input_lease` 段不存在——保留上面的默认值，所以升级前的配置文件原样可用。环境变量在文件之后覆盖，非整数值按既有 `HB_*` 约定静默忽略（同 `HB_BROWSER_DEFAULT_TIMEOUT`）。最后校验：`mode` 必须是小写的 `off` / `advisory` / `strict`，三个数值必须为正；不合法则启动失败，错误信息指出字段与实际取值。
+
 ### 3.5 等待与优先级策略
 
 不做自动抢占。各驱动自行决定等待方式，遵守统一纪律：**交互式任务只在整个写序列期间持有租约，等待回复/轮询期间必须释放。**
