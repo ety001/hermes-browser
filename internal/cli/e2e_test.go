@@ -16,6 +16,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -51,6 +52,7 @@ type e2eRequest struct {
 	authOK  bool   // ...carrying the configured Bearer token
 	session string // Mcp-Session-Id request header
 	status  int    // response status
+	tool    string // tools/call only: the tool named in the request body
 }
 
 // e2eServer is a production-shaped MCP endpoint plus observability.
@@ -139,10 +141,14 @@ func newE2EServer(t *testing.T, full bool) *e2eServer {
 	return s
 }
 
-// recording logs every request before handing it to next.
+// recording logs every request before handing it to next. The request
+// body is buffered (and handed on unchanged) so a tools/call can be
+// attributed to the tool it named.
 func (s *e2eServer) recording(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		next.ServeHTTP(rec, r)
 		s.mu.Lock()
 		s.reqs = append(s.reqs, e2eRequest{
@@ -151,9 +157,38 @@ func (s *e2eServer) recording(next http.Handler) http.Handler {
 			authOK:  r.Header.Get("Authorization") == "Bearer "+e2eToken,
 			session: r.Header.Get("Mcp-Session-Id"),
 			status:  rec.status,
+			tool:    toolCalled(body),
 		})
 		s.mu.Unlock()
 	})
+}
+
+// toolCalled returns the tool a JSON-RPC tools/call request names, "" for
+// every other request.
+func toolCalled(body []byte) string {
+	var req struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(body, &req) != nil || req.Method != "tools/call" {
+		return ""
+	}
+	return req.Params.Name
+}
+
+// toolCalls returns every logged tools/call of that tool.
+func (s *e2eServer) toolCalls(name string) []e2eRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []e2eRequest
+	for _, r := range s.reqs {
+		if r.tool == name {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // requests returns the log so far.
