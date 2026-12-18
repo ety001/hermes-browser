@@ -94,7 +94,8 @@ func (s *Server) setLastTab(id int) {
 // (e.g. unlock_tab's "remember previous, then clear") so the check and the
 // assignment cannot interleave with another handler's. Keep fn free of
 // blocking work (no extension round trips) — hold the mutex only for
-// in-memory state transitions.
+// in-memory state transitions. fn must not call the accessors above or
+// withTabState itself: s.mu is not re-entrant, so doing so deadlocks.
 func (s *Server) withTabState(fn func(locked, last int) (int, int)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -109,29 +110,35 @@ func (s *Server) getActiveTabID(args map[string]any) (int, error) {
 	// critical section: the priority chain reads two shared fields and must
 	// not observe a torn lock/last pair. The blocking extension fallback
 	// below runs without holding s.mu.
-	var resolved int
+	//
+	// found records that one of the three local rules produced an answer.
+	// It is tracked separately from the value because an explicit tab_id of
+	// 0 is an answer too: the handler forwards it and the Extension decides
+	// what tab 0 means (close_tab → active tab, execute_js → NO_TAB). It
+	// must not be replaced by lastTab or by the active-tab query, which
+	// would silently retarget the call.
+	var tabID int
+	var found bool
 	s.withTabState(func(locked, last int) (int, int) {
 		// Tab lock wins over everything: all operations stay confined.
 		if locked != 0 {
-			resolved = locked
+			tabID, found = locked, true
 			return locked, last
 		}
 
-		if tabID, ok := args["tab_id"]; ok {
-			if id, ok := tabID.(float64); ok {
-				resolved = int(id)
-				return locked, last
-			}
+		if arg, ok := args["tab_id"].(float64); ok {
+			tabID, found = int(arg), true
+			return locked, last
 		}
 
 		// Use the tab opened by the most recent navigate/new_tab call
 		if last != 0 {
-			resolved = last
+			tabID, found = last, true
 		}
 		return locked, last
 	})
-	if resolved != 0 {
-		return resolved, nil
+	if found {
+		return tabID, nil
 	}
 
 	// Fallback: query the active tab from the Extension

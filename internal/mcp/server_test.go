@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/ety001/hermes-browser/internal/config"
@@ -234,5 +235,106 @@ func TestHandleNavigateWithoutExtension(t *testing.T) {
 		if !foundError {
 			t.Error("expected some content in result")
 		}
+	}
+}
+
+// toolText returns the text of a tool result's first TextContent entry.
+func toolText(t *testing.T, res *mcplib.CallToolResult) string {
+	t.Helper()
+	if res == nil || len(res.Content) == 0 {
+		t.Fatal("tool returned no content")
+	}
+	tc, ok := res.Content[0].(mcplib.TextContent)
+	if !ok {
+		t.Fatalf("tool returned %T, want mcplib.TextContent", res.Content[0])
+	}
+	return tc.Text
+}
+
+// TestGetActiveTabIDPriority pins the resolution order documented on
+// getActiveTabID: tab lock > explicit tab_id > last tab > active tab.
+// No Extension is connected, so a case that reaches the active-tab fallback
+// fails with ws.ErrNoExtensionConnected — that is how the test tells
+// "resolved locally" apart from "queried the Extension".
+func TestGetActiveTabIDPriority(t *testing.T) {
+	cases := []struct {
+		name    string
+		locked  int
+		last    int
+		args    map[string]any
+		wantID  int
+		wantErr error
+	}{
+		{"tab lock wins over explicit tab_id", 3, 7, map[string]any{"tab_id": float64(11)}, 3, nil},
+		{"tab lock wins over last tab", 3, 7, nil, 3, nil},
+		{"explicit tab_id wins over last tab", 0, 7, map[string]any{"tab_id": float64(11)}, 11, nil},
+		// An explicit tab_id of 0 is an answer too: it is forwarded as-is
+		// and the Extension decides what tab 0 means. It must neither be
+		// replaced by lastTab nor trigger the active-tab query.
+		{"explicit tab_id 0 is honored", 0, 7, map[string]any{"tab_id": float64(0)}, 0, nil},
+		{"last tab used when no tab_id", 0, 7, nil, 7, nil},
+		{"non-numeric tab_id falls through to last tab", 0, 7, map[string]any{"tab_id": "abc"}, 7, nil},
+		{"nothing local: active-tab fallback is queried", 0, 0, nil, 0, ws.ErrNoExtensionConnected},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer()
+			s.setLockedTab(tc.locked)
+			s.setLastTab(tc.last)
+
+			gotID, gotErr := s.getActiveTabID(tc.args)
+			if gotID != tc.wantID || !errors.Is(gotErr, tc.wantErr) {
+				t.Errorf("getActiveTabID() = (%d, %v), want (%d, %v)", gotID, gotErr, tc.wantID, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestLockUnlockTabWithoutExtension pins the lock_tab / unlock_tab contract
+// on the paths that need no Extension: lock_tab with an explicit tab_id sets
+// the lock, and unlock_tab reports the tab it released, clears the lock and
+// leaves lastTab alone.
+func TestLockUnlockTabWithoutExtension(t *testing.T) {
+	s := newTestServer()
+	s.setLastTab(7)
+
+	res, err := s.handleLockTab(nil, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{
+			Name:      "lock_tab",
+			Arguments: map[string]any{"tab_id": float64(42)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("handleLockTab unexpected error: %v", err)
+	}
+	if got := toolText(t, res); got != "Tab locked: 42. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it." {
+		t.Errorf("lock_tab text = %q", got)
+	}
+	if got := s.lockedTab(); got != 42 {
+		t.Errorf("lockedTab() after lock_tab = %d, want 42", got)
+	}
+
+	unlockReq := mcplib.CallToolRequest{Params: mcplib.CallToolParams{Name: "unlock_tab"}}
+	res, err = s.handleUnlockTab(nil, unlockReq)
+	if err != nil {
+		t.Fatalf("handleUnlockTab unexpected error: %v", err)
+	}
+	if got := toolText(t, res); got != "Tab unlocked (was 42). navigate opens new tabs again." {
+		t.Errorf("unlock_tab text = %q", got)
+	}
+	if got := s.lockedTab(); got != 0 {
+		t.Errorf("lockedTab() after unlock_tab = %d, want 0", got)
+	}
+	if got := s.lastTab(); got != 7 {
+		t.Errorf("lastTab() after unlock_tab = %d, want 7 (unlock must not touch lastTab)", got)
+	}
+
+	res, err = s.handleUnlockTab(nil, unlockReq)
+	if err != nil {
+		t.Fatalf("second handleUnlockTab unexpected error: %v", err)
+	}
+	if got := toolText(t, res); got != "No tab lock was active." {
+		t.Errorf("second unlock_tab text = %q", got)
 	}
 }
