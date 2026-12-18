@@ -525,8 +525,9 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   并入原因：注册新工具会立刻打红既有测试，PR 不能带红测试，所以随 P1-4 一起改绿。
   DoD：`make test` 全绿。
   审计记录（2026-12-18）：`TestToolRequiredParams` 原先只断言"列出的参数存在且 `Required` 非空"，没有断言 `holder` 确实在 `Required` 里，也没覆盖 renew / release。现改为 `Required` 与清单精确相等；`TestToolOptionalParams` 断言可选参数不在 `Required` 中且带类型；新增 `TestInputLeaseToolSchema`（四个工具的参数名、JSON 类型、必填集合与 handler 已挂载）和 `TestServerLocalToolsAreTheLeaseTools`（排除集恰好是四个已注册的租约工具，防止以后有工具被悄悄排除在 WS 方法检查之外）；`TestInputLeaseToolDescriptions` 钉住描述必须说明的内容与不得出现的措辞（不得声称强制）。
-- [ ] **P1-6 handler 双会话单测**
+- [x] **P1-6 handler 双会话单测**
   用 `server.NewInProcessSession("A", nil)` / `("B", nil)` + `WithContext` 构造两个会话的 ctx。用例：A 取得 → B 取得（wait=0）得 `LEASE_HELD` → B 续租、释放均得 `LEASE_NOT_OWNER` → A 释放 → B 取得成功；`status` 的 `owner_is_caller` 在 A、B 两会话下相反；带 `lease_id` 的调用在任意会话下都按 token 判定。
+  覆盖对照（场景→用例）：①②③⑤⑥ 由既有 `TestInputLeaseToolContract` 钉到完整文本（"acquire (ttl_s=300)"；"blocked acquire (wait_s=0)"；"renew/release by another session"＋"status after the rejected calls"＋"renew by token" 同一 lease_id 仍有效＝未变未过期；"status by holder"/"status by another session" 共享前缀＝其余字段相同；"renew with a wrong token, sent by the owner"＋"renew by token"）；④新 lease_id≠旧、⑦无会话租约按会话续/放被拒须带 token → 新增 `TestInputLeaseHandoverIssuesNewToken` / `TestInputLeaseSessionlessLeaseRequiresToken`（`internal/mcp/lease_tools_session_test.go`，变异验证 M1/M2 均被杀）。
   DoD：全部通过。
 - [ ] **P1-7 配置加载拆分 `LoadFrom`**
   现状：`config.Load()` 内部的 `findConfigPath()` 直接调用 `flag.Parse()`，会把子命令 `lease` 当成位置参数并停止解析，其后的 `--holder` 等无法被 server 的 flag 集识别。拆出 `LoadFrom(path string) (*Config, error)`（不解析命令行）与 `ResolveConfigPath(explicit string) string`；`Load()` 保持原行为并改为调用它们。
