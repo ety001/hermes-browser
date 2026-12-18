@@ -1,7 +1,7 @@
 # Hermes Browser 产品文档
 
 > 以当前代码实现为准（as-built），用于指导后续开发与维护。
-> 依据：extension/background.js、extension/content.js、internal/*（cmd/server、mcp、ws、config、auth）代码审读 + 44.3 部署实例实测（2026-12-18）。
+> 依据：extension/background.js、extension/content.js、internal/*（cmd/server、mcp、ws、config、auth、lease、cli）代码审读 + 44.3 部署实例实测（2026-12-18）+ 本机真实二进制冒烟（2026-12-19）。
 > 历史设计稿（plans/v1-v6）与审计报告（audit/）已移除，仍然有效的结论已合并进 docs/PRODUCT.md、docs/DESIGN.md、docs/OPERATIONS.md。
 
 ## 1. 产品定位
@@ -21,16 +21,16 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 | Agent 网页操作 | 登录态页面的抓取、点击、表单、截图（如 X、Discord、Steem 前端） |
 | CSP 严格页面 | AWS sign-in、Gemini 等 Trusted Types/CSP 严格页面，用静态注入类工具（get_field_state / resync_input）替代 execute_js |
 | AWS SSO 设备授权 | tai-worker 的 `sso-443-authorize.py` 通过本服务对 44.3 Chrome 完成 Builder ID 授权（读页面状态用 execute_js） |
-| 多 Agent 共享一台浏览器 | 多个 MCP 客户端会话可同时接入（并发语义见 docs/DESIGN.md §5） |
+| 多 Agent 共享一台浏览器 | 多个 MCP 客户端会话可同时接入（并发语义见 docs/DESIGN.md §4；前台输入互斥见 docs/DESIGN.md §4.3） |
 
 ### 非目标（明确不做）
 
 - 不做多浏览器 profile / 多实例管理（一个 server 绑定一个 Chrome 的一个 Extension）。
 - 不做人机验证绕过。
 - 当前不提供 per-client 会话隔离（lock 是浏览器级全局，见 DESIGN.md §4）。
-- 不做后台 tab 截图（captureVisibleTab 平台限制，见 DESIGN.md §4.3）。
+- 不做后台 tab 截图（captureVisibleTab 平台限制，见 DESIGN.md §3.2）。
 
-## 2. 工具清单（19 个，与 internal/mcp/tools.go 注册一致）
+## 2. 工具清单（23 个，与 internal/mcp/server.go 的 registerTools() 注册一致）
 
 所有工具经 MCP 暴露为 `<name>`；Hermes 侧自动加前缀（如 `mcp_hermes_browser_443_click`，前缀取决于 config.yaml 中的 server 名）。
 
@@ -83,6 +83,23 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 |------|------|------|
 | `get_cookies` | `url?`、`name?` | `[{name,value,domain,path,secure,httpOnly}]` |
 
+### 前台输入租约（Server 内，不经扩展）
+
+四个 `input_lease_*` 工具是纯 server 内状态（internal/lease + internal/mcp/lease_tools.go）：不向扩展发任何 WS 命令，扩展断连时仍可用。语义与设计全案见 docs/DESIGN.md §4.3 与 docs/PLAN-INPUT-LEASE.md。
+
+当前 `input_lease.mode` 默认 `off`：无强制检查（前台变更类工具不被拒绝），但工具与 CLI 完全可用；advisory / strict 的强制行为随 PLAN-INPUT-LEASE.md P2 落地。
+
+| 工具 | 参数 | 成功返回 | 失败返回 |
+|------|------|---------|---------|
+| `input_lease_acquire` | `holder`（必填，string）、`purpose?`（string）、`ttl_s?`（number，默认取配置 120；钳制 10–max_ttl_s）、`wait_s?`（number，默认 0；上限 max_wait_s 30） | `{lease_id, holder, expires_in_s}` | 被占：`Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` |
+| `input_lease_renew` | `ttl_s?`、`lease_id?`（给了就只按 token 校验，否则按 MCP 会话） | `{expires_in_s}` | `Error [LEASE_NOT_OWNER]: <原因>`——原因指名当前持有者（`lease is held by <holder>`），或 `no lease is currently held` |
+| `input_lease_release` | `lease_id?` | `{released: true}` | `Error [LEASE_NOT_OWNER]: <原因>`（同上） |
+| `input_lease_status` | `lease_id?`（给了 `owner_is_caller` 只按该 token 判定，会话身份被忽略） | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}`（`acquired_at` 为 RFC3339，空闲时为空串） | —（只读，永不阻塞） |
+
+- `holder` 缺省或为空白时报 `Error: lease: holder must not be empty`；参数类型不对时报 `Error: <参数> must be …`（handler 逐参数校验，不静默丢弃）。
+- 租约同一时刻至多一条；TTL 到期即失效（惰性清理，无需持有者配合）；server 重启 = 租约释放。
+- 同一个 MCP 会话重复 `input_lease_acquire` 是幂等续租：返回原来的 `lease_id`，登记的 holder / purpose 不变（即使这次传了别的名字），只后移过期时刻；别的会话即使用同名 holder 也会得 `LEASE_HELD`——holder 只是登记信息。
+
 ## 3. 安全模型
 
 1. **统一 Token**：顶层 `token` 同时用于 MCP HTTP（Authorization: Bearer）与 WebSocket（query param）；`server.http.token` / `websocket.token` 可分别覆盖。留空则首次启动生成 64 字符 hex 并持久化到 `~/.hermes-browser/.token`。
@@ -93,7 +110,9 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 ## 4. 配置参考
 
-配置路径优先级（高→低）：`-c` 参数 → 环境变量 `HERMES_BROWSER_CONFIG` → `./config.yaml` → `~/.hermes-browser/config.yaml` → 可执行文件同目录。
+配置路径优先级（高→低）：`-c` 参数 → 环境变量 `HERMES_BROWSER_CONFIG` → `./config.yaml` → `~/.hermes-browser/config.yaml` → 可执行文件同目录（未实现，见 `ResolveConfigPath`）。
+
+**前两级（`-c`、`HERMES_BROWSER_CONFIG`）是显式指定**：路径不存在（含悬空符号链接）报 `config file not found: <path>`，存在但不是普通文件（目录、FIFO 等）报 `config path is not a regular file: <path>`——server 启动即失败（stderr 前缀 `Failed to load config: `，退出码 1），不再静默按默认值运行；其它 stat 错误（无权限等）报 `checking config file <path>: …`。**后两级找不到只是没有配置文件**（按默认值启动），不是错误。
 
 ```yaml
 token: ""                       # 留空自动生成 → ~/.hermes-browser/.token
@@ -113,13 +132,40 @@ browser:
 logging:
   level: "info"
   file: ""                      # 留空输出 stderr
+input_lease:
+  default_ttl_s: 120            # 未指定 ttl_s 时的租期（秒）
+  max_ttl_s: 600                # ttl_s 上限（下限固定 10 秒）
+  max_wait_s: 30                # 服务端单次阻塞等待上限（秒，不变量 I7）
+  mode: "off"                   # off | advisory | strict；当前仅 off 生效（强制钩子随 P2 落地）
 ```
 
-环境变量覆盖：`HB_` 前缀 + `_` 分层，如 `HB_TOKEN`、`HB_SERVER_HTTP_BIND`、`HB_WEBSOCKET_BIND`、`HB_BROWSER_DEFAULT_TIMEOUT`、`HB_LOGGING_LEVEL`。
+- `input_lease` 段可整体省略（含升级前的旧配置文件）：文件里没写的字段、以及整个段不存在，都保留默认值，所以升级前的配置文件原样可用。
+- 校验（文件与环境变量覆盖之后）：`mode` 必须是小写的 `off` / `advisory` / `strict`（错误 `input_lease.mode must be one of off, advisory, strict, got "<值>"`）；三个数值必须为正（错误 `input_lease.default_ttl_s must be positive, got <n>`，`max_ttl_s` / `max_wait_s` 同式）。不合法则启动失败。
+
+环境变量覆盖：`HB_` 前缀 + `_` 分层，如 `HB_TOKEN`、`HB_SERVER_HTTP_BIND`、`HB_WEBSOCKET_BIND`、`HB_BROWSER_DEFAULT_TIMEOUT`、`HB_LOGGING_LEVEL`、`HB_INPUT_LEASE_DEFAULT_TTL_S`、`HB_INPUT_LEASE_MAX_TTL_S`、`HB_INPUT_LEASE_MAX_WAIT_S`、`HB_INPUT_LEASE_MODE`。环境变量在文件之后生效；三个数值变量非整数时按既有 `HB_*` 约定静默忽略（同 `HB_BROWSER_DEFAULT_TIMEOUT`），`HB_INPUT_LEASE_MODE` 是字符串、取值会过上面的校验。
 
 stdio 模式：`server.http.bind` 留空时启用；stdin 为 terminal 时打印 WARNING（防误挂起）。stdio 模式下 WebSocket 端口仍需监听（Extension 只认 WebSocket）。
 
-## 5. 部署形态
+## 5. lease CLI 参考
+
+`hermes-browser lease <子命令>` 在**浏览器机器上**运行（可经 ssh 调用），通过 server 的 MCP HTTP 端点调用四个 `input_lease_*` 工具：Bearer token 取自 `-c` 指定的同一份 server 配置，所以 **CLI 与 server 必须同用户运行**。地址由 `server.http.bind` 推导（通配 host（`0.0.0.0` / `[::]` / 省略 host 的 `:19875`）拨号到 `127.0.0.1`，路径 `/mcp`；`bind` 为空报 `HTTP bind not configured`，非法 bind 在拨号前报错、不走降级路径）。子命令分发先于 server 启动路径，`hermes-browser -c x.yaml lease …` 与 `hermes-browser lease -c x.yaml …` 两种写法都可用。
+
+| 子命令 | 行为 | 退出码 |
+|--------|------|--------|
+| `status [--json]` | 查询当前租约并打印（`--json` 原样输出工具的六字段单行 JSON，默认渲染成人类可读的六行） | 0 |
+| `acquire --holder H [--purpose P] [--ttl S] [--wait S]` | 取得租约，并把 `lease_id` 写入 `~/.hermes-browser/lease/H.token` | 0 成功；75 被占（stderr 原样输出 `Error [LEASE_HELD]: …`，不写 token 文件） |
+| `adopt --holder H --lease-id ID` | 把 MCP 会话取得的租约登记到本地 token 文件（混合流程第 2 步）。校验是只读的：`input_lease_status` 带 `lease_id` 判定 `owner_is_caller` 且 holder 相符——**不用 renew 校验**，那会把租期改短 | 0；校验失败（无人持有 / 不是当前租约 / holder 不符）→ 1，不写文件 |
+| `exec --holder H [--purpose P] [--ttl S] [--wait S] [--lease-id ID] -- CMD…` | 先依次用 `--lease-id`、H 的本地 token 续租，都得不到当前租约再 acquire（`--wait` 默认 0）；成功后运行 CMD，期间每 `expires_in_s/3`（下限 1 秒）自动续租一次（续租失败不杀命令，结束后向 stderr 报告；得到 `LEASE_NOT_OWNER` 即停止续租）；**命令结束不释放**——结束需显式 `release`。验证通过的 token 会写入 H 的 token 文件 | CMD 自己的退出码（信号终止 128+信号号，无法启动 127）；75 被占（不执行 CMD） |
+| `release [--holder H] [--lease-id ID] [--force]` | 用 `--lease-id` 或 H 的本地 token 文件释放；token 来自文件时，成功与 `LEASE_NOT_OWNER` 都会清掉该文件（显式 `--lease-id` 不动任何文件） | 0 成功；`LEASE_NOT_OWNER`（stderr 原样输出）、无可用 token → 1 |
+
+- `--holder` 只允许 `[A-Za-z0-9_-]+`；token 文件 `~/.hermes-browser/lease/<holder>.token`（内容为 `lease_id`），文件 0600、目录 0700，每次写入都强制收紧（已存在但权限过宽的会被 chmod 回来）。
+- `acquire` 对同名 holder **不是**续租：租约还在有效期内在本机再 `acquire --holder H`（哪怕 H 的 token 文件就是当前租约）得 75——CLI 每次调用都是新的 MCP 会话，`Acquire` 的幂等只按 MCP 会话识别。延长租期用 `exec`（凭 token 文件自动续租），或调 `input_lease_renew`（带 `lease_id`，或在持有租约的那个 MCP 会话里不带）。
+- `release --force`（人工排障用）：先 `status` 取得**当前** holder，再读本机该 holder 的 token 文件去释放——依赖 CLI 与 server（及 holder）同用户。会话绑定租约（经 MCP 取得、无本地 token）**无法强制释放**：CLI 输出 `lease: 该租约无本地 token，无法强制释放，将在 <n> 秒后过期` 并以 1 退出，只能等 TTL 到期（holder 名不含合法字符、不可能有 token 文件时同理，提示 `…名字不合法，没有本地 token 文件…`）。无人持有时输出 `no lease is currently held; nothing to release` 并退出 0；释放成功输出 `released holder <h> via its local token`。
+- 退出码含义：0 成功；75（`EX_TEMPFAIL`）= 租约被他人持有；1 = 用法 / 配置 / 鉴权 / 其它工具错误；`exec` 除被占外取 CMD 的退出码。
+- 降级（PLAN-INPUT-LEASE.md §3.7）：仅两种情况视为"租约系统不可用"——server 不认识工具（旧二进制，JSON-RPC `-32602` `tool '…' not found`）与连接不可达。此时 stderr 先打 `WARN: input lease unavailable, proceeding without lease`，下一行给原因（`the server predates the input_lease tools` 或 `server unreachable` 与底层错误），`exec` 照常执行 CMD（退出码取 CMD 的），其余子命令按成功退出。鉴权失败（401/403）与其它错误**不降级**，退出码 1——那是配置问题，应当暴露。
+- `-c` 指向不存在的文件同样报错退出（见 §4）：CLI 与 server 用同一条显式路径规则。
+
+## 6. 部署形态
 
 - **Scenario A 同机**：Hermes 与 Chrome 同机，两个端口都绑 127.0.0.1。
 - **Scenario B 跨机**：Hermes 远程 → `http://<browser-ip>:19875/mcp`；WebSocket 只在本机。

@@ -23,7 +23,7 @@ Chrome Extension (Manifest V3)
 目标网页
 ```
 
-命令路由规则：`BACKGROUND_METHODS`（background.js:23-28）内的方法由 Service Worker 直接处理，其余经 `chrome.tabs.sendMessage(tabId)` 转发给 Content Script。lock 免疫方法仅 `list_tabs / lock_tab / unlock_tab`（background.js:31）。
+命令路由规则：`BACKGROUND_METHODS`（background.js:23-28）内的方法由 Service Worker 直接处理，其余经 `chrome.tabs.sendMessage(tabId)` 转发给 Content Script。lock 免疫方法仅 `list_tabs / lock_tab / unlock_tab`（background.js:31）。另有 4 个 `input_lease_*` 工具是 server 内状态（§4.3）：不经 WS、不经扩展，扩展断连时仍可用。
 
 ## 2. 一次请求的完整链路
 
@@ -88,12 +88,46 @@ lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 |------|------|---------|
 | `s.lockedTabID` / `s.lastTabID` | internal/mcp/server.go（mutex 保护的 int 字段） | 已加 mutex：全部经访问器 `lockedTab` / `setLockedTab` / `lastTab` / `setLastTab` / `withTabState` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`，PR #3 / #5，2026-12-18）。与扩展往返交错的状态读写仍不原子（`lock_tab` / `new_tab`；既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
 | `lockedTabID` | extension background.js | 浏览器级单值：多客户端语义 = **后锁者赢**，且一方持锁会劫持另一方全部操作（实测：agent A 锁 Gemini 后，agent B 不带 tab_id 的 execute_js 会被 pin 到 Gemini tab） |
+| input lease 当前租约 | internal/lease `Manager`（自有 `mu` + 广播 channel + 可注入时钟，§4.3） | 单条当前租约，互斥由 Manager 自己的锁保证；快照与归属判定在同一临界区内完成（`StatusFor`）；返回给调用方的一律是副本。与 tab lock 互不读写对方状态（租约工具不触碰 `lockedTabID` / `lastTabID`） |
 
-结论：**多客户端可以同时接入、只读操作可并行；但 lock 是互斥资源，必须短持有**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥的正式方案（input lease）见 docs/PLAN-INPUT-LEASE.md——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。
+结论：**多客户端可以同时接入、只读操作可并行；但 lock 是互斥资源，必须短持有**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥已落地为 input lease（§4.3）——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。设计全案见 docs/PLAN-INPUT-LEASE.md。
+
+### 4.3 前台输入租约（input lease，P1 已落地）
+
+"前台"= { 键盘焦点，鼠标指针，本 display 上各 Chrome 窗口的可见 tab，剪贴板 }，四者物理耦合，是单一整体资源。租约保证**同一时刻至多一条有效租约**（R1），用于多驱动共享前台时"一次连续写序列"的互斥；后台通道（合成 DOM 操作、读）与读类工具完全不受影响（不变量 I1）。工具与 CLI 接口见 docs/PRODUCT.md §2 / §5，驱动接入规范与配置见 docs/PLAN-INPUT-LEASE.md。
+
+**状态机**（internal/lease/lease.go）：
+
+```
+FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同会话重复 acquire（幂等续租：lease_id 与登记的 holder / purpose 不变）──► HELD（expires_at = now+TTL）
+  ▲                                     │
+  └──────────release（持有者）───────────┘
+                                        到期即失效（惰性清理：每个入口先判定，无后台 sweeper）
+```
+
+- TTL 钳制到 `[10s, max_ttl_s]`（`default_ttl_s` / `max_ttl_s` 默认 120 / 600）；`wait_s` 钳制到 `[0, max_wait_s]`（默认上限 30——不变量 I7：单次调用不阻塞超过常见 MCP 客户端超时，更长的等待由驱动在客户端循环完成）。
+- 过期是惰性的：没有后台 sweeper，每个入口（acquire / renew / release / status）先判定 `now >= expires_at` 再操作，所以租约在 `expires_at` 时刻即失效，无需持有者配合（R3）。
+- server 重启 = 租约释放（纯内存状态，R6）；持有者通过 renew 失败（`LEASE_NOT_OWNER`）感知。
+- 等待（`wait_s > 0`）不持锁：等待方停在广播 channel + 定时器（唤醒时刻 = min(等待截止, 当前租约过期时刻)）上，release / 过期 / 超时 / ctx 取消都能唤醒；多个等待方同时醒来时恰好一个拿到租约。
+
+**两种鉴权**，单一入口 `isOwner`（R4）：
+
+| 调用面 | 身份 | 说明 |
+|--------|------|------|
+| MCP 工具 | 会话绑定 | acquire 记录 MCP 会话 ID（`OwnerSession`）；同会话的 renew / release 直接放行。空会话（无 MCP 会话身份的调用方）永不匹配，必须用 token |
+| CLI（每条命令一个新 MCP 会话） | token | acquire 返回 `lease_id`（crypto/rand 128bit hex，常量时间比对）；给了 `lease_id` 就**只**按 token 判定，会话身份被忽略——renew / release / status 三条路径共用同一规则。token 落在 `~/.hermes-browser/lease/<holder>.token`（0600） |
+
+`holder` 与 `purpose` 是人可读的登记信息，不参与鉴权。
+
+**`input_lease_status` 的归属判定**：由只读查询 `StatusFor(leaseID, callerSession)` 完成——返回的快照与 `OwnerIsCaller` 在**同一个临界区**内计算，"刚交接/刚过期仍判为本人""刚取得却判非本人"的窗口不存在；`Status(callerSession)` 等价于 `StatusFor("", callerSession)`。`StatusFor` 除每个入口都会做的惰性过期清理外不触碰租约，也永不泄露 token。
+
+**与 lock 正交**（不变量 I4）：四个租约工具不读写任何 tab 定向状态（`lockedTabID` / `lastTabID`），也不向扩展发命令；tab lock 不改变租约状态。
+
+**拒绝集合**（前台变更类，PLAN-INPUT-LEASE.md §2.3 完全枚举）：`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`；server 之外的 OS 级输入（xdotool、crossdesk 桌面动作）在 server 视野外，只能靠驱动凭 `lease exec` / MCP 工具自觉遵守。**当前默认 `input_lease.mode: off`——off 等价于"无租约"（前台变更类工具不被任何检查拒绝），但四个工具与 CLI 完全可用。** `mode` 的三个取值 `off` / `advisory` / `strict` 已在配置层校验；advisory（警告 + 日志）与 strict（拒绝，`LEASE_REQUIRED` / `LEASE_HELD`）的强制钩子随 P2 落地。
 
 ## 5. 错误码总表
 
-来源：`internal/ws/protocol.go`（WS 协议层）+ `extension/background.js`（本地抛出）。
+来源：`internal/ws/protocol.go`（WS 协议层）+ `extension/background.js`（本地抛出）+ `internal/mcp/lease_tools.go`（租约工具的文本错误码——server 内状态，不进 WS 协议层，扩展无需改动）。
 
 | 错误码 | 来源 | 含义 | 建议动作 |
 |--------|------|------|---------|
@@ -109,6 +143,8 @@ lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 | `TAB_NOT_VISIBLE` | background.js:518-525 | screenshot 目标不是窗口可见 tab | switch_tab 切过去再截（代码故意不自动激活） |
 | `TAB_LOCKED` | background.js:308-313 | 锁定期间调用 new_tab | 用 navigate 在锁定 tab 内加载，或先 unlock_tab |
 | `NO_TAB` | background.js:508-514 / 664-669 | screenshot / execute_js 无 tab 且无法解析（拒绝猜测用户激活 tab） | lock_tab 或传 tab_id |
+| `LEASE_HELD` | lease_tools.go（internal/lease `HeldError` 渲染） | 租约被他人持有：`Error [LEASE_HELD]: holder=<h> purpose=<p> expires_in_s=<n>`（acquire 被拒——被他人占着，且 `wait_s` 的等待预算已用尽，缺省或 0 即立即返回；strict 模式下非持有者的前台变更调用也将返回它，P2） | 看 `expires_in_s` 决定是否等待（客户端循环，单次 wait_s ≤ 30）或与持有者协调；`input_lease_status` 可查 |
+| `LEASE_NOT_OWNER` | lease_tools.go（internal/lease `ErrNotOwner` 渲染） | renew / release 的调用方不是当前持有者——租约已过期、已释放、被他人接管或 server 重启过 | 重新 acquire；CLI 的 exec 会清掉来自文件的失效 token 并重取 |
 
 ## 6. 关键设计决策（ADR 摘要）
 
@@ -122,6 +158,10 @@ lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 | D6 | screenshot 不自动激活 tab | 同 D5；宁可报 TAB_NOT_VISIBLE 也不 steal focus | background.js:517-525 |
 | D7 | 未加锁 navigate 必开新 tab | 永不劫持用户当前页 | tools.go:237-270 |
 | D8 | lock_tab 双写（Go + Extension）且全局 | 单用户自用产品，简化实现；副作用见 §4.2，per-session 隔离列入 backlog | tools.go:728-757 |
+| D9 | 租约做在 server 内，而非独立锁文件 daemon | 唯一的 crossdesk 侧驱动（sso-443-authorize.py）本就经本服务 MCP 通信，server 内单一实现即可被它遵守；一套代码同时提供 MCP 工具与 CLI 两个面，无实现分歧 | internal/lease + internal/mcp/lease_tools.go + internal/cli |
+| D10 | 租约必须带 TTL 且有下限（10s） | 持有者崩溃 / 会话被杀是常态，无 TTL 的锁是单点死锁；TTL 钳制 `[10s, max_ttl_s]`、惰性过期（无 sweeper）、server 重启即释放，系统自愈 | internal/lease/lease.go（clampTTL / expireLocked） |
+| D11 | 租约系统不可用时降级继续而非拒绝 | 仅两种形态（旧二进制的 `-32602` tool not found、连接层不可达）视为"不可用"：CLI 打 WARN 照常执行命令，租约缺失不放大为驱动失效；鉴权失败等配置问题必须暴露（退出 1，不降级） | internal/cli/classify.go（`degradedWarn` / `classify`） |
+| D12 | CLI 每条命令一个 MCP 会话，用后即删 | CLI 是"每命令一进程"的调用面：initialize → 工具调用 → Close；DELETE 经 `bearerTransport` 带凭证，server 侧会话即时回收，长会话不堆积（B14） | internal/cli/client.go（dialSession / Close / bearerTransport） |
 
 ## 7. 通信协议（WS 层）
 
