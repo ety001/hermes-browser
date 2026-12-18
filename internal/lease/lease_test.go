@@ -993,6 +993,9 @@ func TestAuthPaths(t *testing.T) {
 	}
 	denied("release by another session", m.Release("", "sess-b"))
 	denied("release with no token and no session", m.Release("", ""))
+	// A given lease_id is authoritative for Release exactly as for Renew:
+	// the owning session presenting a wrong token is still rejected.
+	denied("release with a wrong token despite the right session", m.Release("wrong", "sess-a"))
 	if err := m.Release("", "sess-a"); err != nil {
 		t.Fatalf("release by session: %v", err)
 	}
