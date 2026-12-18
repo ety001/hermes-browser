@@ -150,9 +150,11 @@ acquire 时若被他人持有：wait_s>0 则阻塞等待（持有者 release/过
 | `input_lease_acquire` | `holder`（必填）、`purpose`、`ttl_s`（默认取配置）、`wait_s`（默认 0，上限取 `max_wait_s`，默认 30；原因见 §3.5） | `{lease_id, holder, expires_in_s}` | `Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` |
 | `input_lease_renew` | `ttl_s`、`lease_id?` | `{expires_in_s}` | `Error [LEASE_NOT_OWNER]: …`（已被他人取得时 reason 指名当前持有者，无人持有时为 `no lease is currently held`；与 §3.8、§5.1 的"renew 失败即重取"一致） |
 | `input_lease_release` | `lease_id?` | `{released: true}` | `Error [LEASE_NOT_OWNER]` |
-| `input_lease_status` | — | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}` | — |
+| `input_lease_status` | `lease_id?` | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}` | — |
 
 错误文本沿用现有 `Error [CODE]: …` 风格（与 `TAB_LOCKED` 一致）。`LEASE_HELD` / `LEASE_NOT_OWNER` 是 server 侧文本错误码，不进 WS 协议层，扩展无需改动、无需重载。
+
+`input_lease_status` 的可选 `lease_id`（P1-8）：给了就按 token 判定 `owner_is_caller`——token 与 renew/release 走同一个鉴权入口，给了 token 就只看 token，会话身份被忽略；没给按会话判定，行为与原来一致。只读、无副作用（校验凭 status 的 held 门与 token 比对完成，不触碰租约），JSON 返回字段不变。CLI 的 `adopt` 用它校验 token（见下）。
 
 **CLI 子命令（`hermes-browser lease …`，在浏览器机器上运行，可经 ssh 调用）**
 
@@ -162,7 +164,7 @@ acquire 时若被他人持有：wait_s>0 则阻塞等待（持有者 release/过
 | `acquire --holder NAME [--purpose T] [--ttl S] [--wait S]` | 取得租约并保存 token | 0 成功；75 被占 |
 | `adopt --holder NAME --lease-id ID` | 把 MCP 取得的租约登记到本地 token 文件（混合流程第 2 步，§3.2） | 0；ID 无效或持有者不符 → 1 |
 | `exec --holder NAME [--purpose T] [--ttl S] [--wait S] -- CMD…` | **续租或取得成功后**执行 CMD；命令运行期间每 TTL/3 自动续租一次；不释放（释放显式调用） | CMD 的退出码；75 被占（不执行） |
-| `release [--holder NAME] [--force]` | 释放自己的租约；`--force` 释放任意租约（人工排障用） | 0 |
+| `release [--holder NAME] [--lease-id ID] [--force]` | 释放自己的租约（`--lease-id` 或 NAME 的本地 token 文件）。`--force` 释放任意租约（人工排障用）：先 `status` 取得**当前** holder，再读本机 `~/.hermes-browser/lease/<holder>.token` 去释放——依赖 CLI 与 server（及 holder）同用户运行；会话绑定租约在本机没有 token 文件，无法强制释放，只能等 TTL 到期（CLI 明确提示剩余秒数并以 1 退出） | 0；无 token 可用 → 1 |
 
 CLI 通过本机 MCP HTTP 端点调用上述工具，token 取自 server 配置（CLI 与 server 同机、同用户，信任边界不变）。它必须能找到 server 用的那份配置——44.3 上二进制不在 PATH，也没有默认路径的配置文件，所以实际调用形式是全路径加显式 `-c`：
 
@@ -535,17 +537,17 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   DoD：`config_test.go` 既有用例不变且通过；`hermes-browser -c x.yaml lease …` 与 `hermes-browser lease -c x.yaml …` 两种写法都可用（在 P1-8 验证）。
   行为变化：`ResolveConfigPath` 返回 `(string, error)`。显式 `-c` 与环境变量 `HERMES_BROWSER_CONFIG` 是"明确要求"的两级：路径不存在（含悬空符号链接）报 `config file not found: <path>`，存在但不是普通文件（目录、FIFO 等）报 `config path is not a regular file: <path>`，其它 stat 错误（如路径分量不是目录、无权限）报 `checking config file <path>: …`；server 启动即以退出码 1 退出（stderr 为 `Failed to load config: …`）。原行为：`-c` 不存在时静默用默认值（不再查环境变量与约定路径）；环境变量不存在时静默跳过、继续查约定路径；指向目录时要到读文件那一步才报 `reading config file …`；FIFO 等特殊文件照读。不变的部分：`./config.yaml` 与 `~/.hermes-browser/config.yaml` 两级找不到仍是"没有配置，用默认值"（返回 `"", nil`）；`HERMES_BROWSER_CONFIG` 设为空串仍视同未设置；符号链接按指向判定；加载顺序（默认值 → 文件 → `HB_*` 覆盖 → 校验 → `ReadLimit` 补默认 → token 解析）与读文件 / 解析错误的包装文本与原来一致。
   审计记录（2026-12-19）：变异验证（仓库外副本，`go test -race`，CI 同版 go1.27.3；`internal/config/config.go` 22 项变异）在原提交上发现 11 项存活——三级优先级顺序都没有钉住（环境变量先于 `-c`、当前目录先于环境变量、家目录先于当前目录；最后一种只在开发者真实 HOME 下有 config.yaml 时才会被杀，否则结果取决于机器），`LoadFrom` 不解析 token、读文件 / 解析错误去掉包装、环境变量先于文件、文件里的 `read_limit` 被默认值覆盖，以及 `Load()` 自身的接线：丢弃解析出的路径、吞掉 `ResolveConfigPath` 的错误、丢掉 `-c` 的值（`TestLoadLegacyConfigWithoutInputLease` 断言的值全部可以由默认值加环境变量给出，`Load()` 完全不读文件也能通过）。必查变异"显式不存在 → 静默回退"在原提交上已被 `TestResolveConfigPathExplicit` 的 "missing file is an error naming the path" 杀掉。修复（只增用例）：`TestResolveConfigPathPrecedence`（三级顺序，空环境变量视同未设置）、`TestResolveConfigPathSymlinks`（指向普通文件 / 悬空 / 指向目录）、`TestLoadFromFileErrors`（两种错误包装文本与 `%w`）、`TestLoadFromEnvOverridesFile`（环境变量覆盖文件，文件里的 `read_limit` 保留）、`TestLoadFromRepeatable`（同一进程连调三次，各自返回独立的 `Config` 且 token 已解析；`Load()` 第二次调用会因重复注册 `-c` 而 panic）、`TestLoadWiring`（在子进程里跑真正的 `Load()`：`-c`、环境变量、`-c` 不存在报错、无配置时生成 token；子进程改写 `os.Args`，因为 go test 自身的 flag 解析会先于任何用例拒绝未知的 `-c`）。修复后 22 项变异全部被杀。另加 `TestMain` 把 HOME 指到临时目录：原用例靠"设了 `HB_TOKEN`"避免生成 `~/.hermes-browser/.token`，变异去掉环境变量覆盖后测试会写进开发者的真实家目录（本次实测）。`TestLoadLegacyConfigWithoutInputLease` 只改了注释（原注释提到已删除的 `findConfigPath`），既有用例的断言未动。真实二进制对照（master 与本分支各构建一份，临时 HOME 与 cwd，同一组场景）：`-c` 不存在、悬空链接、环境变量不存在三项在 master 上静默按默认值启动，本分支退出码 1 并在 stderr 给出路径；FIFO 在 master 上阻塞在读、本分支报错；目录两边都是退出码 1（文本不同）；合法文件、符号链接、坏 YAML、无参数、约定路径命中与三级顺序两边一致；`-c configs/deploy.yaml` 能启动并响应 `/health`。`go test -count>1` 全包重跑仍会因 `Load()` 重复注册 flag 而 panic——master 上同样如此，用 `-run` 排除该用例即可（新用例 `-count=10 -shuffle=on` 无闪烁）。
-- [ ] **P1-8 CLI `hermes-browser lease`**
-  新增 `internal/cli/lease.go`；`cmd/server/main.go` 在调用 `config.Load()` **之前**检查 `os.Args[1] == "lease"`，命中则交给 CLI 并用独立 `FlagSet` 解析（`-c/--config`、`--holder`、`--purpose`、`--ttl`、`--wait`、`--lease-id`、`--force`、`--json`，`--` 之后为要执行的命令）。
+- [x] **P1-8 CLI `hermes-browser lease`**
+  新增 `internal/cli`（`args.go` 分发与解析、`client.go` MCP 会话与结果解析、`classify.go` 降级分类、`token.go` token 文件、`lease.go` 子命令、`exec.go` 自动续租）；`cmd/server/main.go` 在调用 `config.Load()` **之前**用 `cli.SplitLeaseArgs(os.Args[1:])` 识别 `lease` 子命令（允许前面带全局 `-c/--config` 及其值，`-c=x.yaml`、`--config x.yaml` 两种写法都可用；其余任何参数——含无参数与 `--help`——照旧走 server 启动路径），命中则交给 CLI 的独立 `FlagSet`（`-c/--config`、`--holder`、`--purpose`、`--ttl`、`--wait`、`--lease-id`、`--force`、`--json`，`--` 之后为要执行的命令；`lease --help` 与每个子命令的 `--help` 可用）。
   实现要点：
-  - MCP 客户端用 `client.NewStreamableHttpClient`（已在依赖内，不新增）；地址由 `server.http.bind` 推导（`0.0.0.0` → `127.0.0.1`），token 用 `cfg.GetHTTPToken()`；每次调用 initialize → call → 关闭会话。`bind` 为空时报错"HTTP bind not configured"。
-  - 子命令：`status`、`acquire`、`adopt`（把 MCP 取得的 `lease_id` 写入本地 token 文件，供混合流程使用，§3.2）、`exec`（续租或取得成功后执行命令，**不释放**）、`release`（`--force` 可释放任意租约）。
-  - `exec` 在命令运行期间每 TTL/3 自动续租一次，命令结束后停止；续租失败不杀正在运行的命令，但在其结束后向 stderr 报告。
-  - 退出码：成功 0；被占 75（`EX_TEMPFAIL`）且不执行命令；`exec` 其他情况取命令自身的退出码；`adopt` 的 `lease_id` 无效或持有者不符 → 1。
-  - token 文件 `~/.hermes-browser/lease/<holder>.token`，0600；`holder` 只允许 `[A-Za-z0-9_-]`。
-  - 降级仅限两种情况：`-32602`（`tool '…' not found`，对端是旧二进制）和连接层不可达。此时 stderr 打 `WARN: input lease unavailable, proceeding without lease`，照常执行命令。鉴权失败（401/403）与其它错误**不降级**——那是配置问题，应当暴露，退出码非 0 非 75。
+  - MCP 客户端用 `client.NewStreamableHttpClient`（已在依赖内，不新增）；地址由 `server.http.bind` 推导（`0.0.0.0` / `[::]` / 空 host → `127.0.0.1`，路径 `/mcp`，非法 bind 在拨号前报错），token 用 `cfg.GetHTTPToken()`；每条命令 initialize → 调用 → 关闭会话；`exec` 在命令运行期间保持会话用于续租。`bind` 为空时报错"HTTP bind not configured"。配置用 `ResolveConfigPath` + `LoadFrom` 加载（`-c` 指向不存在的文件会报错，P1-7 语义）。
+  - 子命令：`status`（`--json` 原样输出，否则人类可读）；`acquire`（成功写 token 文件；被占 → stderr 原文 + 75，不写）；`adopt`（用扩展后的 `input_lease_status` 的 `lease_id` 参数无副作用校验 token 是当前租约且 holder 相符，通过才写 token 文件；**不用 renew 校验**——那会把租期改短）；`exec`（先凭 `--lease-id` 或 token 文件续租，`LEASE_NOT_OWNER` 则删 token 文件改走 acquire——`--wait` 默认 0；被占 → 75 且不执行；成功后执行 CMD，期间每 `expires_in_s/3`（下限 1 秒）续租一次，续租失败不杀命令、结束后向 stderr 报告；**不释放**）；`release`（`--lease-id` 或 holder 的 token 文件；成功与 `LEASE_NOT_OWNER` 都清掉失效的 token 文件）。`--force` 的语义（编排者已定）：先 `status` 取得当前 holder，再读本机该 holder 的 token 文件释放——依赖 CLI 与 server 同用户；会话绑定租约无本地 token 时提示"该租约无本地 token，无法强制释放，将在 N 秒后过期"并退出 1。
+  - 退出码：成功 0；被占 75（`EX_TEMPFAIL`）且不执行命令；`exec` 其他情况取命令自身的退出码（信号终止按 128+信号号，无法启动为 127）；`adopt` 校验失败 → 1；`release` 无 token 可用 → 1。
+  - token 文件 `~/.hermes-browser/lease/<holder>.token`，内容为 `lease_id`，文件 0600、目录 0700；`holder` 只允许 `[A-Za-z0-9_-]+`。
+  - 降级仅限两种情况（`classify` 纯函数，按真实 mcp-go 客户端错误形态单测）：`-32602`（`tool '…' not found`，对端是旧二进制）和连接层不可达（拨号失败）。此时 stderr 打 `WARN: input lease unavailable, proceeding without lease`，`exec` 照常运行命令（退出码取命令的），其余子命令直接成功退出。鉴权失败（401/403）与其它错误（含其他 `-32602`）**不降级**——那是配置问题，应当暴露，退出码 1。
+  - 对 `internal/mcp` 的唯一扩展：`input_lease_status` 增加可选 `lease_id`（给了就按 token 判定 `owner_is_caller`，与 `isOwner` 一致：给了 token 就只看 token；只读、无副作用、JSON 字段不变）。Manager 不暴露 token 查询（bearer 凭证不进 Status），Server 在自身四个 handler 内记录最近一次成功变更的租约 ID 供 status 比对，常量时间比对。
   - 配置：44.3 上二进制不在 PATH，也没有 `~/.hermes-browser/config.yaml`，所以调用形式固定为全路径加 `-c`（§3.3）。CLI 与 server 须同用户运行；不同用户时用 `-c` 指向同一配置文件。
-  DoD：`make build` 产出同一个二进制，`./hermes-browser lease --help` 可用，`./hermes-browser`（无参数）行为不变。
+  DoD：`make build` 产出同一个二进制，`./hermes-browser lease --help` 可用，`./hermes-browser`（无参数）行为不变；`make lint`、`make test-race` 通过；`internal/lease` 零改动。真实二进制冒烟（临时 HOME、空闲端口）：status → acquire → status → exec → release → 被占的 exec 得 75，两种 `-c` 写法均验证（见任务报告）。
 - [ ] **P1-9 CLI 集成测试**
   新增 `internal/cli/lease_test.go`，进程内起真实 MCP HTTP server：A `acquire` → B `exec --wait 0 -- touch marker` 退出 75 且 marker 不存在 → A `release` → B `exec` 成功且 marker 存在 → `release --force` 可释放他人租约 → `status --json` 字段齐全 → `adopt`：用另一会话经 MCP 取得 `lease_id` 后 `adopt` 成功、随后的 `exec` 能续租，错误的 `lease_id` 退出 1 → `exec` 运行一条耗时超过一个 TTL 的命令，结束后 `status` 显示租约未过期 → 对"返回 `-32602`"的桩降级执行，对"返回 401"的桩不降级 → P1-7 的两种 `-c` 写法。
   DoD：全部通过（`-race`）。
