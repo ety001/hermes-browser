@@ -6,7 +6,7 @@ MCP bridge for Hermes Agent to control a real Chrome browser through a Chrome Ex
 
 | Doc | Content |
 |-----|---------|
-| [docs/PRODUCT.md](docs/PRODUCT.md) | Product scope, full tool inventory (19), security model, config reference |
+| [docs/PRODUCT.md](docs/PRODUCT.md) | Product scope, full tool inventory (23), lease CLI reference, security model, config reference |
 | [docs/DESIGN.md](docs/DESIGN.md) | As-built architecture: tab targeting & lock semantics, background-tab behavior, concurrency model, error codes, ADRs — read before changing `extension/` or `internal/` |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Deploy/upgrade, troubleshooting, multi-agent coexistence (AWS auto auth), known issues & backlog |
 | [docs/PLAN-INPUT-LEASE.md](docs/PLAN-INPUT-LEASE.md) | Development plan: front-end input lease (TTL, holder registry, blocking wait) for multi-agent coexistence — phases P0–P3, invariants, acceptance criteria |
@@ -295,7 +295,7 @@ SESSION_ID=$(curl -s -i -X POST http://<SERVER_IP>:19875/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' \
   | grep -i "Mcp-Session-Id" | awk '{print $2}' | tr -d '\r')
 
-# List all 19 tools
+# List all 23 tools
 curl -s -X POST http://<SERVER_IP>:19875/mcp \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
@@ -312,9 +312,11 @@ curl -s -X POST http://<SERVER_IP>:19875/mcp \
 
 ---
 
-## MCP Tools (19)
+## MCP Tools (23)
 
 All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_browser_` (per server name).
+
+A `lease` CLI (`hermes-browser lease status|acquire|adopt|exec|release`) drives the same input lease from the browser machine's shell (exit codes 0/75/1, token files under `~/.hermes-browser/lease/`) — full reference in [docs/PRODUCT.md](docs/PRODUCT.md) §5.
 
 > **Tab targeting semantics:** every operation resolves a target tab as
 > `lock_tab` state > explicit `tab_id` (only tab-management tools expose it) > last opened tab > active tab.
@@ -378,6 +380,17 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_brows
 | `get_field_state` | `selector` (req) or `text_prefix`, `focus?`, `click?` | `{found, focused, rect{x,y,w,h}, screen_off{x,y}, tag, value_len}` — rect + screen_off = OS screen coords |
 | `resync_input` | `selector` (req) | `{found, value_len}` — fixes React `_valueTracker` desync after password-manager autofill |
 
+### Foreground Input Lease (server-side, no extension round trip)
+
+Pure server state (internal/lease + internal/mcp/lease_tools.go): these four never send a WebSocket command and keep working while the extension is disconnected. With the default `input_lease.mode: off` they coordinate drivers but enforce nothing (advisory/strict enforcement lands with plan P2). See [docs/DESIGN.md](docs/DESIGN.md) §4.3.
+
+| Tool | Parameters | Returns | Failure |
+|------|-----------|---------|---------|
+| `input_lease_acquire` | `holder` (req), `purpose?`, `ttl_s?` (default 120, clamped 10–max_ttl_s), `wait_s?` (default 0, capped by max_wait_s 30) | `{lease_id, holder, expires_in_s}` | `Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` |
+| `input_lease_renew` | `ttl_s?`, `lease_id?` (token auth when given, session otherwise) | `{expires_in_s}` | `Error [LEASE_NOT_OWNER]: <reason>` |
+| `input_lease_release` | `lease_id?` | `{released: true}` | `Error [LEASE_NOT_OWNER]: <reason>` |
+| `input_lease_status` | `lease_id?` (when given, `owner_is_caller` is decided by that token alone) | `{held, holder, purpose, acquired_at, expires_in_s, owner_is_caller}` (`acquired_at` RFC3339, empty when free) | — (read-only, never blocks) |
+
 ### Error Codes
 
 | Code | Meaning | Suggested Action |
@@ -393,6 +406,8 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_brows
 | `TAB_NOT_VISIBLE` | `screenshot` target is not the visible tab of its window (never auto-activates) | `switch_tab` first |
 | `TAB_LOCKED` | `new_tab` called while a tab lock is active | `navigate` loads inside the locked tab, or `unlock_tab` first |
 | `NO_TAB` | `screenshot`/`execute_js` without a resolvable tab (refuses to guess) | `lock_tab` or pass `tab_id` |
+| `LEASE_HELD` | The input lease is held by someone else (`input_lease_acquire` rejected non-blocking) | Wait client-side (single `wait_s` ≤ 30) or coordinate with the holder; `input_lease_status` shows holder & remaining seconds |
+| `LEASE_NOT_OWNER` | The caller of `input_lease_renew`/`input_lease_release` is not the current holder (expired, released, taken over, or server restarted) | Re-acquire |
 
 ---
 
@@ -423,7 +438,7 @@ make clean      # remove binary
 │   ├── config/config.go           # YAML + env + CLI config, token auto-gen
 │   ├── auth/auth.go               # Token validation, HTTP middleware
 │   ├── ws/                        # WebSocket protocol, hub, client, server
-│   └── mcp/                       # MCP server, 19 tool handlers
+│   └── mcp/                       # MCP server, 23 tool handlers
 ├── extension/                     # Chrome Extension (Manifest V3)
 │   ├── manifest.json
 │   ├── background.js              # Service Worker

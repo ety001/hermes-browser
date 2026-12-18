@@ -55,6 +55,30 @@ ssh crossdesk 'systemctl status hermes-browser --no-pager | head -4; sha256sum /
 
 服务重启后扩展指数退避重连（1s/2s/4s…上限 30s），期间命令报 NO_EXTENSION_CONNECTED，5-10s 自动恢复；`ss -tnp | grep 19876` 看到 ESTAB 即恢复。
 
+### 3.7 租约错误：LEASE_HELD / LEASE_NOT_OWNER（P1 落地，`mode=off` 下工具可用、无强制）
+
+两个错误都是 `input_lease_*` 工具返回的文本（server 内状态，见 DESIGN.md §4.3），不进 WS 协议层：
+
+- `Error [LEASE_HELD]: holder=<h> purpose=<p> expires_in_s=<n>`：租约被他人持有（`input_lease_acquire` 非阻塞被拒）。`expires_in_s` 是剩余寿命（向上取整）——默认租期 120s、上限 600s，到期即失效，无需持有者配合。处理：需要前台就等（客户端循环重试，单次 `wait_s` ≤ 30，服务端把单次阻塞钳制在 `max_wait_s`），或与持有者协调；`input_lease_status` / `lease status` 随时可查持有者与剩余时间。读路径与后台通道工具不受租约影响，可继续用。
+- `Error [LEASE_NOT_OWNER]: <原因>`：`input_lease_renew` / `input_lease_release` 的调用方不是当前持有者。原因两种：`lease is held by <holder>`（被他人接管）与 `no lease is currently held`（已过期、已释放，或 server 重启过——租约是纯内存状态）。处理：重新 acquire；持有者应在自己的写序列结束后显式 release，忘记 release 由 TTL 兜底。
+- 人工强制释放：`lease release --force`——先 `status` 取得当前 holder，再读**本机**该 holder 的 token 文件（`~/.hermes-browser/lease/<holder>.token`）去释放。限制：依赖 CLI 与 server（及 holder）同用户；会话绑定租约（经 MCP 取得、没 adopt 过）在本机没有 token 文件，无法强制释放，CLI 会提示剩余秒数并以 1 退出——只能等 TTL 到期。当前 server 不会输出任何 `[input_lease]` 前缀的日志（advisory 的结构化日志随 P2 落地），排障只能靠工具返回值。
+
+### 3.8 lease CLI 的退出码与降级行
+
+- **退出 75**（`EX_TEMPFAIL`）：`acquire` / `exec` 非阻塞时租约被他人持有，命令不执行。stderr 有完整的 `Error [LEASE_HELD]: …` 行，按 §3.7 处理。
+- **退出 1**：用法错误（子命令/flag、`--holder` 字符集）、配置错误（含 `-c` 指向不存在的文件，见 §3.9）、鉴权失败（401/403）、`adopt` 校验失败、`release` 无可用 token。这一类**不降级**——是配置/环境问题，应当暴露而不是吞掉。
+- **退出 0 + `WARN: input lease unavailable, proceeding without lease`**：租约系统不可用的降级路径（§3.7 / PLAN §3.7）。判定落在每一次 `input_lease_*` 调用上，原因在 WARN 的下一行 `lease: (…)` 给出，只有两种：
+  - `the server predates the input_lease tools`（JSON-RPC `-32602` `tool '…' not found`）——server 是没升级的旧二进制；
+  - `server unreachable`（连接层不可达）——server 没起、端口不对、网络问题。
+  降级时 `exec` 照常执行命令（退出码取命令的），其余子命令按成功返回。见到 WARN 先确认 server 已换成含 input_lease 工具的二进制并正常运行，再重试；不建议在降级状态下跑需要前台互斥的写序列。
+- `exec` 的其余退出码 = 被执行命令自己的退出码（信号终止 128+信号号，无法启动 127）；命令运行期间的自动续租失败只向 stderr 报告（`lease: WARN renewal failed…`），不改变退出码。
+
+### 3.9 配置路径指向不存在的文件（启动即退出，P1-7）
+
+`-c` 与 `HERMES_BROWSER_CONFIG` 是显式指定：路径不存在（含悬空符号链接）→ `config file not found: <path>`；存在但不是普通文件（目录、FIFO 等）→ `config path is not a regular file: <path>`；其它 stat 错误（无权限等）→ `checking config file <path>: …`。server 侧 stderr 前缀 `Failed to load config: ` 并以退出码 1 退出；CLI 侧前缀 `lease: ` 同样退出 1。约定路径（`./config.yaml`、`~/.hermes-browser/config.yaml`）找不到不是错误，按默认值启动。
+
+对 systemd（44.3 为系统级单元 `/etc/systemd/system/hermes-browser.service`）：`ExecStart` 里 `-c` 的路径写错时 server 启动即失败、单元起不来（journal 里能看到上面的错误文本），不再静默按默认值运行——升级后单元起不来的第一件事就是核对 `ExecStart` 的路径。
+
 ## 4. 多任务共存约束（44.3：Gemini 头脑风暴 × AWS auto auth）
 
 > 本节是过渡期约定（靠 agent 自觉 + pgrep 探测）。正式方案是前台输入租约，见 [docs/PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md)；P1.5 接入完成后本节改写为租约流程。
@@ -82,6 +106,28 @@ ssh crossdesk 'pgrep -f sso-443-authorize' && echo "AWS auth running, wait" || e
 
 存在进程 → 等待其退出后再执行写操作。轮询类读操作不受影响，可继续。
 
+P1 起可先用租约查询看是否有驱动持有前台租约（`mode=off` 下即已可用）：
+
+```bash
+ssh crossdesk '/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-browser/configs/deploy.yaml lease status'
+# held: true 时输出 holder / purpose / expires_in_s——按 OPERATIONS §3.7 等它释放或到期；
+# held: false 表示当前无人持有前台租约。
+```
+
+注意：`held: false` 目前不能替代上面的 pgrep 探测——旧驱动（sso-443-authorize.py、Gemini skill）尚未接入租约（P1.5 接入后本节改写为租约流程），pgrep 仍要查。
+
+### lease CLI 的使用（44.3）
+
+44.3 上二进制不在 PATH、也没有默认路径的配置文件，调用形式固定为**全路径 + 显式 `-c`**（指向 server 运行用的同一份配置；CLI 用它拿 MCP 地址与 Bearer token，所以 **CLI 与 server 须同用户**——44.3 上即 root）：
+
+```
+/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-browser/configs/deploy.yaml lease <子命令> [flags]
+```
+
+- 子命令：`status`（查询）、`acquire`（取得并保存 token）、`adopt`（把 MCP 会话取得的租约登记到本地，混合流程见 PLAN-INPUT-LEASE.md §3.2）、`exec`、`release`；flag 与退出码的完整清单见 docs/PRODUCT.md §5 与 `lease --help`。
+- `exec` 的语义：先续租（`--lease-id` → holder 的本地 token 文件）或直接 acquire（`--wait` 默认 0，被占退出 75 不执行命令），成功后运行 `--` 之后的命令；命令运行期间每 `expires_in_s/3`（下限 1 秒）自动续租一次，覆盖单条长命令（如数十秒的 `xdotool type`）；**命令结束不释放**——一次写序列 = 若干次 `exec` + 末尾一次 `lease release --holder <h>`。
+- token 文件目录：`~/.hermes-browser/lease/<holder>.token`（内容为 `lease_id`，文件 0600、目录 0700）。
+
 ## 5. 已知问题与改进 backlog
 
 ### 5.1 已落地（原 audit 建议中已实现）
@@ -94,6 +140,7 @@ ssh crossdesk 'pgrep -f sso-443-authorize' && echo "AWS auth running, wait" || e
 | get_content 截断（T2 部分） | ✅ 追加 `[content truncated]`（无 total_length 字段） |
 | waitForTabComplete 超时应 reject 而非 resolve（E1） | ✅ 现在 reject + TIMEOUT 码（background.js:496-502） |
 | B1：mcp 包 `s.lockedTabID`/`s.lastTabID` 多客户端数据竞争 | ✅ `mu sync.Mutex` + 访问器 `lockedTab`/`setLockedTab`/`lastTab`/`setLastTab`/`withTabState`（server.go），纯内存的读-判定-写原子；并发回归测试 `internal/mcp/concurrency_test.go`（PR #3、#5，2026-12-18）；CI 自 PR #2 起每次 push/PR 跑 `make lint` + `make test-race`。已知限制：`lock_tab`/`new_tab` 中 Go 侧状态写入与扩展往返交错，跨 I/O 不原子（既有行为，PLAN-INPUT-LEASE.md P2-3 消除）；扩展侧 lock 仍是浏览器级单值 |
+| B11：前台输入租约（4 个 `input_lease_*` 工具 + `hermes-browser lease` CLI，`mode=off`） | ✅ `internal/lease` 状态机 + `internal/mcp/lease_tools.go` + `internal/cli`（PLAN-INPUT-LEASE.md P1-1～P1-9，2026-12-19）；TTL 默认 120s（钳制 10–600s）、惰性过期、`wait_s` 上限 30s；强制模式（advisory/strict）与 per-session lock 待 P2（B12）。使用说明见本文件 §3.7 / §3.8 / §4，接口见 PRODUCT.md §2 / §5，设计见 DESIGN.md §4.3 |
 
 ### 5.2 未落地 backlog（按影响排序）
 
@@ -108,13 +155,12 @@ ssh crossdesk 'pgrep -f sso-443-authorize' && echo "AWS auth running, wait" || e
 | B8 | WS token 移出 query param（首条消息认证） | token 可能进日志 | audit A1 |
 | B9 | token 文件与配置文件路径关系澄清 | 困惑 | audit C1 |
 | B10 | get_content 截断返回 total_length | LLM 判断信息完整性 | audit T2 |
-| B11 | 前台输入租约：`input_lease_acquire/renew/release/status` 工具 + `hermes-browser lease` CLI | 多 agent 共享前台时写序列互斥；TTL 自愈；持有者可查 | [PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) P1 |
-| B12 | 租约强制模式（advisory → strict）与 per-session lock 落地 | 未遵守的经 server 工具不再抢前台 | [PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) P2 |
+| B12 | 租约强制模式（advisory → strict）与 per-session lock 落地（B11 的工具与 CLI 已落地，当前 `mode=off` 无强制） | 未遵守的经 server 工具不再抢前台 | [PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) P2 |
 | B13 | 启用 mcp-go `server.WithRecovery()` 并补一条 panic 回归测试 | 现状：本仓库 `NewServer` 构造 `NewMCPServer` 未传任何 option（internal/mcp/server.go:33-36），而 v0.53.0 的 tool handler 中间件默认为空（mcp-go server/server.go:626）——tool handler panic 不被捕获，穿透 JSON-RPC dispatcher（server/hooks.go:139 注释）；StreamableHTTP 路径上 `HandleMessage` 同步跑在 HTTP handler goroutine 内（server/streamable_http.go:606），所以只落到 net/http 的按连接兜底：该连接被关闭，客户端得到 EOF 而非 JSON-RPC 错误响应，进程不退出、重连后原会话可继续（2026-12-18 以 mcp-go v0.53.0 实测）。建议：构造 server 时传 `server.WithRecovery()`（无参数；把 panic 转成 JSON-RPC `INTERNAL_ERROR`（-32603）错误响应，server/server.go:375-391）并补一条 panic 回归测试 | 审计 PR #4 时发现（2026-12-18） |
 | B14 | **MCP 会话空闲回收（服务端）——CLI 侧已修；服务端已落地（P1-9b，2026-12-19，默认 24 小时）。** 现状（调查时）：`cmd/server/main.go` 的 `NewStreamableHTTPServer` 不传任何 option，mcp-go v0.53.0 在未配置 `WithSessionIdleTTL` 时**不回收**会话（`NewStreamableHTTPServer` 仅在 `sessionIdleTTL > 0` 时启动 sweeper；该 option 的注释："A zero or negative value disables the sweeper (the default)"）。会话只在客户端发来 DELETE 时被清理（`handleDelete` → `Terminate` + `cleanupSessionState`），而 `/mcp` 整段挂在鉴权中间件后面——不带 Bearer 的 DELETE 得 401，会话就留下。P1-8 审计（2026-12-19）实测：CLI 原 `Close()` 的 DELETE 不带凭证、且 `exec` 根本不关会话，6 次调用残留 6 个会话；已修（凭证经 RoundTripper 覆盖所有请求、`exec` 也关闭；修后 6/6 终止、DELETE 全部 200）。残留风险：被杀的 agent、崩溃或不实现 DELETE 的 MCP 客户端（含 tai-worker 的自写 `McpHttp`，未核实）仍会在 server 进程生命周期内各留一个会话（`MCPServer.sessions` 与 `activeSessions` 各一项 + 一个 `streamableHttpSession`：通知 channel 容量 100 × 48 字节 ≈ 4.8 KB，另 3 个容量 10 的请求 channel 与一个 `sync.Map`），server 以 systemd 长期运行时只增不减。**调查结论（mcp-go v0.53.0 源码 + 实测，TTL=1s）**：(a) 保持默认的 `StatelessGeneratingSessionIdManager`、只加 `WithSessionIdleTTL(T)`：sweeper 每 `max(T/2, 1s)` 清掉空闲超过 T 的会话的 per-session 传输状态并注销；会话 ID 仍能通过（只校验格式），**空闲超过 T 的长连接客户端下一次调用照常成功**（server 为它新建临时会话，实测 `err=nil`、会话 ID 不变），客户端既不会、也不需要重新 initialize；代价是它不再登记在通知列表里、`clientInfo`/capabilities 丢失，直到它下次 initialize（或它的独立 GET 流重连，见 (d)）——本 server 目前不向客户端推送任何通知，无实际影响。(b) **不要**同时切 `WithStateful(true)`：其 `InsecureStatefulSessionIdManager` 把回收的会话标为 terminated，客户端下一次调用得 404，mcp-go 客户端报 `ErrSessionTerminated`（"need to re-initialize"）且**不会自动重新 initialize**（实测第二次调用同样失败），自写客户端拿到 HTTP 404 → sso 驱动 fail-closed 中止本次续期；并且它的 `terminated` tombstone 永不删除，本身又是每会话一项的泄漏。(c) **已实施：** `server.WithSessionIdleTTL(24 * time.Hour)`（sweeper 间隔 12h），只作为"客户端不发 DELETE"的兜底：24h 远大于任何合法客户端的空闲间隔（MCP agent 会话两次工具调用之间可空闲数小时到数天），而 lease 的 `owner_session` 与 P2 的 per-session tab lock 都按会话 ID 字符串存放在本仓库自己的状态里，不依赖 mcp-go 的 per-session store，回收不影响它们。风险：若将来依赖会话登记（服务端通知推送、跨调用的 sampling/elicitation 持久会话），空闲超过 TTL 后需重新 initialize 才能恢复。改动点已随 P1-9b 落地：创建对外 transport 抽为 `internal/mcp` 的 `mcp.NewStreamableHTTPHandler`（默认挂 `WithSessionIdleTTL(24h)`，保持默认 stateless 管理器、未启用 WithStateful；main.go 改调它），`internal/mcp/session_idle_test.go` 钉住回收 / 回收后同一会话 ID 继续可用 / 活跃不回收 / 会话绑定租约仍可续租四条行为（审计后扩为 8 个用例，另加 `cmd/server/main_test.go` 2 个，见 (g)）；需重启 server 生效（44.3 重启窗口，P1-11）。**审计补充（P1-9b 审计，2026-12-19：mcp-go v0.53.0 源码 + 进程内用例 + Python MCP SDK 实测）。** (d) "空闲"的精确定义：`touchSession` 只在两处被调用——POST 到达时（`handlePost`，在处理之前，所以进行中的请求不会续期）与独立 GET SSE 流写出一个事件之后（`handleGet`）。打开着但静默的 GET 流不算活动；打开（或重连）一次 GET 流算活动，并把已被回收的会话重新登记。回收动作只有会话管理器的 `Terminate` 加 `cleanupSessionState`（注销、删 active-session 条目、删 per-session stores、删 last-activity 条目），不关闭任何连接、不打断进行中的请求：进行中的 POST 与打开的 GET 流各自持有会话对象的引用，照常完成——进程内实测，`input_lease_acquire` 的等待方在等待期间会话被回收，释放后仍被唤醒、应答 200、按原会话 ID 持有租约。(e) GET 流被断开（server 重启、代理空闲超时）之后：mcp-go 客户端（`WithContinuousListening`）的 `listenForever` 1 秒后自动重连并带同一会话 ID，只有 404 / 405 才停止；Python MCP SDK（Hermes 所用，本机 Hermes 运行环境里是 2.3.0）在发出 `notifications/initialized` 后即打开独立 GET 流，断开后 1 秒重连（同一会话 ID），连续 2 次异常后放弃该流、POST 照常；该流还受 httpx 读超时约束（Hermes 配 300s），静默超过读超时即 `ReadTimeout`，实测（读超时调到 2s）重连一次后不再有 GET 流——SDK 的既有行为，与本改动无关。(f) Python 客户端实测（TTL=1s，隔离的探针 server：`mcp.NewStreamableHTTPHandler` + 鉴权中间件）：initialize → 打开 GET 流 → 空闲 3s 被回收（流未被关闭）→ 同一会话 `tools/call input_lease_status` 200 → server 端断流 → SDK 1 秒后带同一会话 ID 重连、会话再次被回收 → 同一会话 `tools/call` 200；全程一次 initialize，关闭时 DELETE 200。结论：默认 stateless + 24h 对现有长连接客户端（mcp-go、Python）没有可见影响。(g) 覆盖：`internal/mcp/session_idle_test.go` 8 个用例（原 4 个，加生产默认值与 extra 覆盖、回收确实清掉三张表、GET 流的回收与恢复、等待中的 acquire）与 `cmd/server/main_test.go` 2 个（HTTP 接线启动 sweeper、stdio 占位不启动）。变异（仓库外副本，只跑 `TestSession`，24 项）：原提交存活 16 项，补测后 22 项被杀；存活的 2 项是已知边界——main.go 调用点若额外传 `WithStateful(true)`，24h TTL 下测试观察不到（靠评审；`internal/mcp` 的用例只钉函数自身的默认值）；sweeper 间隔公式在亚秒 TTL 下与 1s 下限等价（`max(T/2, 1s)`，生产的 12h 只是源码结论） | 审计 PR #13 时发现（2026-12-19）；P1-8 审计记录；P1-9b 审计补充（2026-12-19） |
 
 ### 5.3 维护纪律
 
 - 改行为先更新 docs/DESIGN.md 对应小节（本文档与代码强锚定，漂移即是债）。
-- 新增工具必须：internal/mcp/tools.go 注册 + background.js 路由（BACKGROUND_METHODS 或 content.js dispatch）+ README 工具表 + 本文件工具清单同步。
+- 新增工具必须：internal/mcp 注册（tools.go；server 本地工具如 `input_lease_*` 在 lease_tools.go，不经扩展）+ 需要扩展执行的再加 background.js 路由（BACKGROUND_METHODS 或 content.js dispatch）+ README 工具表 + 本文件工具清单同步。
 - lock 相关改动必须同时考虑两处状态（Go + extension）的一致性。

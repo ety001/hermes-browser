@@ -7,7 +7,7 @@ Key sections:
 - [Quick Start](./README.md#quick-start) — build or download, configure, start
 - [systemd service](./README.md#3-run-as-a-systemd-user-service-recommended) — auto-start on boot
 - [File placement on browser machine](./README.md#file-placement-on-browser-machine)
-- [MCP Tools (15)](./README.md#mcp-tools-15) — parameter reference
+- [MCP Tools (23)](./README.md#mcp-tools-23) — parameter reference
 - [Troubleshooting](./README.md#troubleshooting)
 
 ## Quick Reference
