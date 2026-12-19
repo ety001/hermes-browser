@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -164,9 +165,22 @@ func (s *Server) withTabState(fn func(locked, last int) (int, int)) {
 	s.lockedTabID, s.lastTabID = newLocked, newLast
 }
 
+// sendCmd is the single funnel through which this Server sends a command to
+// the Extension (P2-1, docs/PLAN-INPUT-LEASE.md §11.4). It forwards to
+// hub.SendCommand verbatim — no wrapping, rewriting, logging or error
+// handling of its own — so every handler keeps its exact behavior while
+// later phases gain one place to hook (P2-3 clears the session's tab lock
+// on TAB_CLOSED / TAB_NOT_FOUND responses; P2-4 adds the lease hook).
+//
+// ctx is accepted for that upcoming work but deliberately unused here: this
+// task is a pure move, and Go permits unused function parameters.
+func (s *Server) sendCmd(ctx context.Context, method string, params any, tabID int) (*ws.Response, error) {
+	return s.hub.SendCommand(method, params, tabID)
+}
+
 // getActiveTabID resolves the target tab ID from request arguments.
 // Priority: tab lock > explicit tab_id arg > lastTabID (from navigate/new_tab) > active tab.
-func (s *Server) getActiveTabID(args map[string]any) (int, error) {
+func (s *Server) getActiveTabID(ctx context.Context, args map[string]any) (int, error) {
 	// Decide between lock / explicit arg / last tab inside one withTabState
 	// critical section: the priority chain reads two shared fields and must
 	// not observe a torn lock/last pair. The blocking extension fallback
@@ -203,7 +217,7 @@ func (s *Server) getActiveTabID(args map[string]any) (int, error) {
 	}
 
 	// Fallback: query the active tab from the Extension
-	resp, err := s.hub.SendCommand(ws.MethodListTabs, nil, 0)
+	resp, err := s.sendCmd(ctx, ws.MethodListTabs, nil, 0)
 	if err != nil {
 		return 0, err
 	}

@@ -251,7 +251,7 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 	locked := s.lockedTab()
 	if locked != 0 {
 		params["wait_until"] = waitUntil
-		resp, err := s.hub.SendCommand("navigate", params, locked)
+		resp, err := s.sendCmd(ctx, "navigate", params, locked)
 		if err != nil {
 			if isNoExtensionError(err) {
 				return mcplib.NewToolResultText("Error: Chrome Extension is not connected. Please check if the Hermes Browser extension is running."), nil
@@ -267,7 +267,7 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 		return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (locked tab %d)\nTitle: %s", urlStr, locked, title)), nil
 	}
 
-	resp, err := s.hub.SendCommand("new_tab", params, 0)
+	resp, err := s.sendCmd(ctx, "new_tab", params, 0)
 	if err != nil {
 		if isNoExtensionError(err) {
 			return mcplib.NewToolResultText("Error: Chrome Extension is not connected. Please check if the Hermes Browser extension is running."), nil
@@ -303,7 +303,7 @@ func (s *Server) handleScreenshot(ctx context.Context, req mcplib.CallToolReques
 
 	selector, _ := args["selector"].(string)
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -320,7 +320,7 @@ func (s *Server) handleScreenshot(ctx context.Context, req mcplib.CallToolReques
 		params["selector"] = selector
 	}
 
-	resp, err := s.hub.SendCommand("screenshot", params, tabID)
+	resp, err := s.sendCmd(ctx, "screenshot", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -348,7 +348,7 @@ func (s *Server) handleGetContent(ctx context.Context, req mcplib.CallToolReques
 		contentType = "text"
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -360,7 +360,7 @@ func (s *Server) handleGetContent(ctx context.Context, req mcplib.CallToolReques
 		params["selector"] = selector
 	}
 
-	resp, err := s.hub.SendCommand("get_content", params, tabID)
+	resp, err := s.sendCmd(ctx, "get_content", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -384,7 +384,7 @@ func (s *Server) handleClick(ctx context.Context, req mcplib.CallToolRequest) (*
 		return mcplib.NewToolResultError("selector is required"), nil
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -396,7 +396,7 @@ func (s *Server) handleClick(ctx context.Context, req mcplib.CallToolRequest) (*
 		params["timeout"] = timeout
 	}
 
-	resp, err := s.hub.SendCommand("click", params, tabID)
+	resp, err := s.sendCmd(ctx, "click", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -420,7 +420,7 @@ func (s *Server) handleType(ctx context.Context, req mcplib.CallToolRequest) (*m
 		return mcplib.NewToolResultError("text is required"), nil
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -436,7 +436,7 @@ func (s *Server) handleType(ctx context.Context, req mcplib.CallToolRequest) (*m
 		params["press_enter"] = pressEnter
 	}
 
-	resp, err := s.hub.SendCommand("type", params, tabID)
+	resp, err := s.sendCmd(ctx, "type", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -460,7 +460,7 @@ func (s *Server) handleScroll(ctx context.Context, req mcplib.CallToolRequest) (
 		amount = "one_page"
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -470,7 +470,7 @@ func (s *Server) handleScroll(ctx context.Context, req mcplib.CallToolRequest) (
 		"amount":    amount,
 	}
 
-	resp, err := s.hub.SendCommand("scroll", params, tabID)
+	resp, err := s.sendCmd(ctx, "scroll", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -495,7 +495,7 @@ func (s *Server) handleExecuteJs(ctx context.Context, req mcplib.CallToolRequest
 		returnValue = rv
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -505,7 +505,7 @@ func (s *Server) handleExecuteJs(ctx context.Context, req mcplib.CallToolRequest
 		"return_value": returnValue,
 	}
 
-	resp, err := s.hub.SendCommand("execute_js", params, tabID)
+	resp, err := s.sendCmd(ctx, "execute_js", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -526,7 +526,7 @@ func (s *Server) handleGetFieldState(ctx context.Context, req mcplib.CallToolReq
 		return mcplib.NewToolResultError("selector or text_prefix is required"), nil
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -545,7 +545,7 @@ func (s *Server) handleGetFieldState(ctx context.Context, req mcplib.CallToolReq
 		params["all"] = all
 	}
 
-	resp, err := s.hub.SendCommand("get_field_state", params, tabID)
+	resp, err := s.sendCmd(ctx, "get_field_state", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -569,12 +569,12 @@ func (s *Server) handleResyncInput(ctx context.Context, req mcplib.CallToolReque
 		return mcplib.NewToolResultError("selector is required"), nil
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
 
-	resp, err := s.hub.SendCommand("resync_input", map[string]any{"selector": selector}, tabID)
+	resp, err := s.sendCmd(ctx, "resync_input", map[string]any{"selector": selector}, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -603,7 +603,7 @@ func (s *Server) handleWaitFor(ctx context.Context, req mcplib.CallToolRequest) 
 		state = "visible"
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -616,7 +616,7 @@ func (s *Server) handleWaitFor(ctx context.Context, req mcplib.CallToolRequest) 
 		params["timeout"] = timeout
 	}
 
-	resp, err := s.hub.SendCommand("wait_for", params, tabID)
+	resp, err := s.sendCmd(ctx, "wait_for", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -631,7 +631,7 @@ func (s *Server) handleWaitFor(ctx context.Context, req mcplib.CallToolRequest) 
 func (s *Server) handleGetCookies(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -644,7 +644,7 @@ func (s *Server) handleGetCookies(ctx context.Context, req mcplib.CallToolReques
 		params["name"] = name
 	}
 
-	resp, err := s.hub.SendCommand("get_cookies", params, tabID)
+	resp, err := s.sendCmd(ctx, "get_cookies", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -657,7 +657,7 @@ func (s *Server) handleGetCookies(ctx context.Context, req mcplib.CallToolReques
 }
 
 func (s *Server) handleListTabs(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-	resp, err := s.hub.SendCommand("list_tabs", nil, 0)
+	resp, err := s.sendCmd(ctx, "list_tabs", nil, 0)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -691,7 +691,7 @@ func (s *Server) handleSwitchTab(ctx context.Context, req mcplib.CallToolRequest
 	}
 
 	params := map[string]any{}
-	resp, err := s.hub.SendCommand("switch_tab", params, int(tabID))
+	resp, err := s.sendCmd(ctx, "switch_tab", params, int(tabID))
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -707,12 +707,12 @@ func (s *Server) handleCloseTab(ctx context.Context, req mcplib.CallToolRequest)
 	args := req.GetArguments()
 
 	// tab_id is optional; if not provided, close the current tab
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
 
-	resp, err := s.hub.SendCommand("close_tab", nil, tabID)
+	resp, err := s.sendCmd(ctx, "close_tab", nil, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -733,12 +733,12 @@ func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) 
 		id := int(tabID)
 		s.setLockedTab(id)
 		// Sync the extension's local lock state (best-effort).
-		_, _ = s.hub.SendCommand("lock_tab", map[string]any{"tab_id": float64(id)}, 0)
+		_, _ = s.sendCmd(ctx, "lock_tab", map[string]any{"tab_id": float64(id)}, 0)
 		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", id)), nil
 	}
 
 	// No tab_id: lock the user's currently visible tab (extension resolves it)
-	resp, err := s.hub.SendCommand("lock_tab", map[string]any{}, 0)
+	resp, err := s.sendCmd(ctx, "lock_tab", map[string]any{}, 0)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -767,7 +767,7 @@ func (s *Server) handleUnlockTab(ctx context.Context, req mcplib.CallToolRequest
 	})
 	if previous != 0 {
 		// Inform the extension so its local lock state matches.
-		_, _ = s.hub.SendCommand("unlock_tab", map[string]any{}, 0)
+		_, _ = s.sendCmd(ctx, "unlock_tab", map[string]any{}, 0)
 		return mcplib.NewToolResultText(fmt.Sprintf("Tab unlocked (was %d). navigate opens new tabs again.", previous)), nil
 	}
 	return mcplib.NewToolResultText("No tab lock was active."), nil
@@ -788,7 +788,7 @@ func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (
 		params["url"] = url
 	}
 
-	resp, err := s.hub.SendCommand("new_tab", params, 0)
+	resp, err := s.sendCmd(ctx, "new_tab", params, 0)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -815,7 +815,7 @@ func (s *Server) handleHover(ctx context.Context, req mcplib.CallToolRequest) (*
 		return mcplib.NewToolResultError("selector is required"), nil
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -824,7 +824,7 @@ func (s *Server) handleHover(ctx context.Context, req mcplib.CallToolRequest) (*
 		"selector": selector,
 	}
 
-	resp, err := s.hub.SendCommand("hover", params, tabID)
+	resp, err := s.sendCmd(ctx, "hover", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -848,7 +848,7 @@ func (s *Server) handleSelectOption(ctx context.Context, req mcplib.CallToolRequ
 		return mcplib.NewToolResultError("value is required"), nil
 	}
 
-	tabID, err := s.getActiveTabID(args)
+	tabID, err := s.getActiveTabID(ctx, args)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
@@ -858,7 +858,7 @@ func (s *Server) handleSelectOption(ctx context.Context, req mcplib.CallToolRequ
 		"value":    value,
 	}
 
-	resp, err := s.hub.SendCommand("select_option", params, tabID)
+	resp, err := s.sendCmd(ctx, "select_option", params, tabID)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}

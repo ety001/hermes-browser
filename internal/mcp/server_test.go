@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -364,7 +365,7 @@ func TestGetActiveTabIDPriority(t *testing.T) {
 			s.setLockedTab(tc.locked)
 			s.setLastTab(tc.last)
 
-			gotID, gotErr := s.getActiveTabID(tc.args)
+			gotID, gotErr := s.getActiveTabID(context.Background(), tc.args)
 			if gotID != tc.wantID || !errors.Is(gotErr, tc.wantErr) {
 				t.Errorf("getActiveTabID() = (%d, %v), want (%d, %v)", gotID, gotErr, tc.wantID, tc.wantErr)
 			}
