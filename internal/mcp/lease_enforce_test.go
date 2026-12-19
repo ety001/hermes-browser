@@ -201,8 +201,13 @@ var (
 // this build has the hook. Call it right after connect, before any tool call.
 func (ee *enforceExtension) awaitConnectUnlock(t *testing.T) {
 	t.Helper()
-	leaseConnectHookOnce.Do(func() { leaseConnectHook = ee.unlockArrives(time.Second) })
-	if !leaseConnectHook {
+	probing := false
+	leaseConnectHookOnce.Do(func() {
+		probing = true
+		leaseConnectHook = ee.unlockArrives(time.Second)
+	})
+	// The probe already consumed this connection's own hook frame.
+	if probing || !leaseConnectHook {
 		return
 	}
 	if !ee.unlockArrives(5 * time.Second) {
