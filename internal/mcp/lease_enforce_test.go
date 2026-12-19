@@ -183,6 +183,50 @@ func (ee *enforceExtension) connect(t *testing.T, s *Server) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	ee.awaitConnectUnlock(t)
+}
+
+// The P2-3 connection hook (server.go NewServer: one best-effort unlock_tab
+// per extension connect) landed on master after this branch forked, so the
+// stub has to work with and without it. The first connect of the test binary
+// probes for the frame; once seen, every connect waits for it, so no
+// assertion after connect ever sees the hook's traffic. Without the hook the
+// probe costs one short wait per test binary.
+var (
+	leaseConnectHookOnce sync.Once
+	leaseConnectHook     bool
+)
+
+// awaitConnectUnlock consumes the connection hook's single unlock_tab when
+// this build has the hook. Call it right after connect, before any tool call.
+func (ee *enforceExtension) awaitConnectUnlock(t *testing.T) {
+	t.Helper()
+	leaseConnectHookOnce.Do(func() { leaseConnectHook = ee.unlockArrives(time.Second) })
+	if !leaseConnectHook {
+		return
+	}
+	if !ee.unlockArrives(5 * time.Second) {
+		t.Fatal("the connection hook's unlock_tab never reached the enforce extension")
+	}
+}
+
+// unlockArrives consumes recorded requests until an unlock_tab shows up or
+// the wait elapses. Only connect-time traffic is on the channel at that
+// point; anything else is put back for the caller.
+func (ee *enforceExtension) unlockArrives(wait time.Duration) bool {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case req := <-ee.frames:
+			if req.Method == ws.MethodUnlockTab {
+				return true
+			}
+			ee.frames <- req
+		case <-timer.C:
+			return false
+		}
+	}
 }
 
 func (ee *enforceExtension) drain() {
@@ -1053,6 +1097,16 @@ func TestFrontendLeaseRegisteredToolsEnum(t *testing.T) {
 						// The lease tool's OWN §3.3 LEASE_HELD (identical
 						// formatting, its own semantics — not a hook verdict).
 						expectText(t, "input_lease_acquire", er.text[name], leaseRejectHeldFormat)
+					}
+				case "lock_tab", "unlock_tab":
+					// P2-3 (on master since this branch forked) made both
+					// tools server-side: no lock-class command reaches the
+					// wire any more. Either way the tool must have run —
+					// a wire frame, or its own success text.
+					if !strings.Contains(er.frames[name], name+" tab=") &&
+						!strings.HasPrefix(er.text[name], "Tab locked: ") &&
+						!strings.HasPrefix(er.text[name], "Tab unlocked (was ") {
+						t.Errorf("%s did not execute: wire = %q, text = %q", name, er.frames[name], er.text[name])
 					}
 				default:
 					// WS tool: its own command must have reached the wire.
