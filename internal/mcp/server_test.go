@@ -362,8 +362,8 @@ func TestGetActiveTabIDPriority(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestServer()
-			s.setLockedTab(tc.locked)
-			s.setLastTab(tc.last)
+			s.setLockedTab("", tc.locked)
+			s.setLastTab("", tc.last)
 
 			gotID, gotErr := s.getActiveTabID(context.Background(), tc.args)
 			if gotID != tc.wantID || !errors.Is(gotErr, tc.wantErr) {
@@ -379,7 +379,7 @@ func TestGetActiveTabIDPriority(t *testing.T) {
 // leaves lastTab alone.
 func TestLockUnlockTabWithoutExtension(t *testing.T) {
 	s := newTestServer()
-	s.setLastTab(7)
+	s.setLastTab("", 7)
 
 	res, err := s.handleLockTab(nil, mcplib.CallToolRequest{
 		Params: mcplib.CallToolParams{
@@ -393,8 +393,8 @@ func TestLockUnlockTabWithoutExtension(t *testing.T) {
 	if got := toolText(t, res); got != "Tab locked: 42. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it." {
 		t.Errorf("lock_tab text = %q", got)
 	}
-	if got := s.lockedTab(); got != 42 {
-		t.Errorf("lockedTab() after lock_tab = %d, want 42", got)
+	if got := s.lockedTab(""); got != 42 {
+		t.Errorf("lockedTab(\"\") after lock_tab = %d, want 42", got)
 	}
 
 	unlockReq := mcplib.CallToolRequest{Params: mcplib.CallToolParams{Name: "unlock_tab"}}
@@ -405,11 +405,11 @@ func TestLockUnlockTabWithoutExtension(t *testing.T) {
 	if got := toolText(t, res); got != "Tab unlocked (was 42). navigate opens new tabs again." {
 		t.Errorf("unlock_tab text = %q", got)
 	}
-	if got := s.lockedTab(); got != 0 {
-		t.Errorf("lockedTab() after unlock_tab = %d, want 0", got)
+	if got := s.lockedTab(""); got != 0 {
+		t.Errorf("lockedTab(\"\") after unlock_tab = %d, want 0", got)
 	}
-	if got := s.lastTab(); got != 7 {
-		t.Errorf("lastTab() after unlock_tab = %d, want 7 (unlock must not touch lastTab)", got)
+	if got := s.lastTab(""); got != 7 {
+		t.Errorf("lastTab(\"\") after unlock_tab = %d, want 7 (unlock must not touch lastTab)", got)
 	}
 
 	res, err = s.handleUnlockTab(nil, unlockReq)

@@ -1,10 +1,11 @@
 package mcp
 
 // Concurrency regression tests for the Server tab-state accessors (P0-5).
-// MCP handlers run one goroutine per tool call and share lockedTabID /
-// lastTabID through the mutex-guarded accessors on server.go. These tests
-// hammer the handlers concurrently so `go test -race` pins the invariant
-// "no data race on the tab state, no lost invariant under interleaving".
+// MCP handlers run one goroutine per tool call and share the per-session tab
+// state (the tabStates map on server.go) through the mutex-guarded
+// accessors. These tests hammer the handlers concurrently so `go test -race`
+// pins the invariant "no data race on the tab state, no lost invariant under
+// interleaving".
 //
 // Worker goroutines never call t.Fatal / FailNow (only valid on the test
 // goroutine): they record failures in a failureRecorder or write their own
@@ -138,7 +139,7 @@ func TestConcurrentNewTabRejection(t *testing.T) {
 				Arguments: map[string]any{"tab_id": float64(7)},
 			},
 		})
-		locked = s.lockedTab()
+		locked = s.lockedTab("")
 	})
 	if lockErr != nil {
 		t.Fatalf("handleLockTab unexpected error: %v", lockErr)
@@ -209,7 +210,7 @@ func TestConcurrentNewTabRejection(t *testing.T) {
 		unlockRes, unlockErr = s.handleUnlockTab(nil, mcplib.CallToolRequest{
 			Params: mcplib.CallToolParams{Name: "unlock_tab"},
 		})
-		lockedNow = s.lockedTab()
+		lockedNow = s.lockedTab("")
 	})
 	if unlockErr != nil {
 		t.Fatalf("handleUnlockTab unexpected error: %v", unlockErr)
@@ -310,9 +311,9 @@ func TestConcurrentHandlerMixedTraffic(t *testing.T) {
 						fail.add("getActiveTabID(gi=%d) = %d, want >= 0", gi, id)
 					}
 				case 5: // direct accessor traffic on lastTab
-					s.setLastTab(gi + 1)
-					if got := s.lastTab(); got < 0 {
-						fail.add("lastTab() = %d, want >= 0 (gi=%d)", got, gi)
+					s.setLastTab("", gi+1)
+					if got := s.lastTab(""); got < 0 {
+						fail.add("lastTab(\"\") = %d, want >= 0 (gi=%d)", got, gi)
 					}
 				}
 			}
@@ -327,8 +328,8 @@ func TestConcurrentHandlerMixedTraffic(t *testing.T) {
 	// handlers cannot set it without an extension).
 	var locked, last int
 	boundedCall(t, "final tab-state read", func() {
-		locked = s.lockedTab()
-		last = s.lastTab()
+		locked = s.lockedTab("")
+		last = s.lastTab("")
 	})
 	if locked != 0 &&
 		(locked < concurrencyLockIDBase || locked >= concurrencyLockIDBase+concurrencyLockIDSpan) {
