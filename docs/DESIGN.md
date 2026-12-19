@@ -124,7 +124,7 @@ FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同
 
 **与 lock 正交**（不变量 I4）：四个租约工具不读写任何 tab 定向状态（`tabStates`，P2-2 前为 `lockedTabID` / `lastTabID`），也不向扩展发命令；tab lock 不改变租约状态。
 
-**拒绝集合**（前台变更类，PLAN-INPUT-LEASE.md §2.3 完全枚举）：`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`；server 之外的 OS 级输入（xdotool、crossdesk 桌面动作）在 server 视野外，只能靠驱动凭 `lease exec` / MCP 工具自觉遵守。**当前默认 `input_lease.mode: off`——off 等价于"无租约"（前台变更类工具不被任何检查拒绝），但四个工具与 CLI 完全可用。** `mode` 的三个取值 `off` / `advisory` / `strict` 已在配置层校验；advisory（警告 + 日志）与 strict（拒绝，`LEASE_REQUIRED` / `LEASE_HELD`）的强制钩子随 P2 落地。
+**拒绝集合**（前台变更类，PLAN-INPUT-LEASE.md §2.3 完全枚举）：`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`；server 之外的 OS 级输入（xdotool、crossdesk 桌面动作）在 server 视野外，只能靠驱动凭 `lease exec` / MCP 工具自觉遵守。**当前默认 `input_lease.mode: off`——off 等价于"无租约"（前台变更类工具不被任何检查拒绝），但四个工具与 CLI 完全可用。** `mode` 的三个取值 `off` / `advisory` / `strict` 已在配置层校验；advisory（警告 + `[input_lease]` 日志）与 strict（拒绝，`LEASE_REQUIRED` / `LEASE_HELD`，不执行）的强制钩子已随 P2-4 落地（`internal/mcp/lease_enforce.go`，只在上述四个调用点生效；`mode=off` 与持有者调用行为不变）。
 
 ## 5. 错误码总表
 
