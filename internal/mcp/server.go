@@ -254,11 +254,9 @@ func (s *Server) storeTabState(sess string, locked, last int) {
 // the Extension (P2-1, docs/PLAN-INPUT-LEASE.md §11.4). It forwards to
 // hub.SendCommand verbatim — no wrapping, rewriting, logging or error
 // handling of its own — so every handler keeps its exact behavior, and later
-// phases find every send in one place (P2-4 will add the lease hook).
-// phases find every send in one place. (The P2-4 input-lease hook does
-// NOT sit here: it is called at the four foreground-changing handlers
-// in lease_enforce.go.)
-//
+// phases find every send in one place. (The P2-4 input-lease hook does NOT
+// sit here: it is called at the four foreground-changing handlers in
+// lease_enforce.go.)
 //
 // P2-3 adds the one piece of behavior the funnel exists for: when a command
 // that was routed to a specific tab (tabID > 0; tab_id-less commands route
