@@ -9,6 +9,14 @@ package mcp
 // that only read, only use the lease tools, or unlock down to (0,0) leave
 // nothing behind).
 //
+// The second half of the file (TestSessionLockConstrains… onward) closes
+// the gaps the P2-2 audit found by mutation: a session's lock must bind
+// that session's own navigate / new_tab, a lock_tab without tab_id must
+// land in the calling session, the read accessors themselves must not
+// create entries, withTabState must run fn under the mutex, and each
+// write accessor must keep the other field. The wiring guard for the call
+// sites lives in tab_state_callsite_test.go.
+//
 // Wire-level assertions read the frames the stub extension receives, so a
 // regression that resolves the wrong tab is caught even when the handler
 // masks it behind a generic success text. Session ctxs reuse leaseSessionCtx
@@ -27,6 +35,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,7 +49,9 @@ import (
 // tabbedExtension stands in for the Chrome Extension. It answers like
 // echoExtension (sendcmd_test.go), except that new_tab responses carry a
 // minted tab_id like the real extension does — that is what an unlocked
-// navigate / new_tab handler needs to record a session's last tab. All
+// navigate / new_tab handler needs to record a session's last tab — and
+// lock_tab responses report the tab they locked (the requested one, else
+// the visible tab 55), which is what a lock_tab without tab_id needs. All
 // other methods get the echo map. frames records every request in arrival
 // order; nextID is only touched by the single read loop, so it needs no
 // mutex of its own.
@@ -81,6 +92,19 @@ func startTabbedExtension(t *testing.T) *tabbedExtension {
 					"url":    newTabURL(req.Params),
 					"title":  fmt.Sprintf("title of %v", newTabURL(req.Params)),
 				}
+			} else if req.Method == "lock_tab" {
+				// The real extension locks the requested tab when the
+				// command names one, else the visible tab, and reports
+				// the tab it locked.
+				locked := float64(55)
+				if id, ok := paramNumber(req.Params, "tab_id"); ok && id > 0 {
+					locked = id
+				}
+				answer.Data = map[string]any{
+					"tab_id": locked,
+					"title":  "Locked",
+					"url":    "https://locked.example/",
+				}
 			} else {
 				answer.Data = map[string]any{
 					"echo_method": req.Method,
@@ -109,6 +133,43 @@ func newTabURL(params any) any {
 		return m["url"]
 	}
 	return nil
+}
+
+// paramNumber reads a numeric field out of a request's params (typed any
+// on the wire protocol); ok is false when it is absent or not a number.
+func paramNumber(params any, key string) (float64, bool) {
+	m, ok := params.(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	f, ok := m[key].(float64)
+	return f, ok
+}
+
+// drainFrames empties the stub's frame channel. The stub records a request
+// BEFORE answering it, so once a handler has returned, every frame that
+// call produced is already queued: draining right after a call yields
+// exactly that call's frames, in arrival order.
+func drainFrames(te *tabbedExtension) []ws.Request {
+	var out []ws.Request
+	for {
+		select {
+		case req := <-te.frames:
+			out = append(out, req)
+		default:
+			return out
+		}
+	}
+}
+
+// wireSummary renders frames as "method tab=N", space separated, in
+// arrival order — what an assertion compares against.
+func wireSummary(reqs []ws.Request) string {
+	parts := make([]string, 0, len(reqs))
+	for _, r := range reqs {
+		parts = append(parts, fmt.Sprintf("%s tab=%d", r.Method, r.TabID))
+	}
+	return strings.Join(parts, " ")
 }
 
 // connect dials the tabbed extension and registers the connection with s's
@@ -603,5 +664,225 @@ func TestConcurrentSessionTabStateHasNoRace(t *testing.T) {
 		if got := s.lockedTab(sess); got != 0 {
 			t.Errorf("lockedTab(%q) = %d after the run, want 0 (every worker ends unlocked)", sess, got)
 		}
+	}
+}
+
+// --------------------------------------------------------------------------
+// Gaps the P2-2 audit closed (each test below kills a mutation that
+// survived the original seven).
+// --------------------------------------------------------------------------
+
+// TestSessionLockConstrainsItsOwnNavigateAndNewTab completes the lock half
+// of the isolation: a session's lock must still bind THAT session — its
+// navigate loads inside the locked tab, its new_tab is refused — while
+// every other session stays free, and none of it may be resolved from or
+// written to the shared "" entry.
+func TestSessionLockConstrainsItsOwnNavigateAndNewTab(t *testing.T) {
+	te := startTabbedExtension(t)
+	s := newTestServer()
+	te.connect(t, s)
+	ctxA, ctxB := leaseSessionCtx(s, "own-A"), leaseSessionCtx(s, "own-B")
+
+	lockSessionTab(t, s, ctxA, 5)
+	drainFrames(te) // the best-effort lock_tab sync to the extension
+
+	// A's navigate loads inside A's locked tab: navigate(tab 5) on the
+	// wire, not new_tab — and it does not become a "last tab" of A's.
+	if got := navigateAsText(t, s, ctxA, "https://a.example/in-lock"); !strings.Contains(got, "(locked tab 5)") {
+		t.Errorf("navigate under A's own lock text = %q, want it to report the locked tab 5", got)
+	}
+	if got := wireSummary(drainFrames(te)); got != "navigate tab=5" {
+		t.Errorf("navigate under A's own lock on the wire = %q, want %q", got, "navigate tab=5")
+	}
+	if got := s.lastTab("own-A"); got != 0 {
+		t.Errorf("lastTab(own-A) = %d after a locked navigate, want 0 (a locked navigate is not a new tab)", got)
+	}
+
+	// A's own lock disables A's new_tab — and nothing reaches the
+	// extension for it.
+	wantRefused := "Error [TAB_LOCKED]: Tab lock is active (tab 5). new_tab is disabled — use navigate to load a URL inside the locked tab, or call unlock_tab first."
+	if got := newTabAsText(t, s, ctxA, "https://a.example/refused"); got != wantRefused {
+		t.Errorf("new_tab under A's own lock text = %q, want %q", got, wantRefused)
+	}
+	if got := wireSummary(drainFrames(te)); got != "" {
+		t.Errorf("a refused new_tab reached the extension: %q", got)
+	}
+
+	// B is free: its navigate opens a tab and remembers it as B's own.
+	bLast := mintedTabID(t, navigateAsText(t, s, ctxB, "https://b.example/1"))
+	drainFrames(te)
+	if got := s.lockedTab("own-A"); got != 5 {
+		t.Errorf("lockedTab(own-A) = %d after B's navigate, want 5", got)
+	}
+	if got := s.lastTab("own-A"); got != 0 {
+		t.Errorf("B's navigate moved A's last tab: lastTab(own-A) = %d, want 0", got)
+	}
+
+	// A unlocks: new_tab works again and becomes A's own last tab.
+	unlockAsText(t, s, ctxA)
+	drainFrames(te)
+	newTabAsText(t, s, ctxA, "https://a.example/after-unlock")
+	drainFrames(te)
+	aLast := s.lastTab("own-A")
+	if aLast == 0 || aLast == bLast {
+		t.Errorf("lastTab(own-A) = %d after A's new_tab, want a non-zero id of A's own (≠ B's %d)", aLast, bLast)
+	}
+	if got := s.lastTab("own-B"); got != bLast {
+		t.Errorf("A's new_tab moved B's last tab: lastTab(own-B) = %d, want %d", got, bLast)
+	}
+	// Nothing of the above may live in the shared "" entry.
+	if got := s.lockedTab(""); got != 0 {
+		t.Errorf(`lockedTab("") = %d, want 0: a session's lock must not be stored under ""`, got)
+	}
+	if got := s.lastTab(""); got != 0 {
+		t.Errorf(`lastTab("") = %d, want 0: a session's new tab must not be stored under ""`, got)
+	}
+
+	// On the wire each session's next read still hits its own tab.
+	contentAsText(t, s, ctxA, nil)
+	contentAsText(t, s, ctxB, nil)
+	if got := wireTabIDs(t, te.frames, "get_content", 2); !reflect.DeepEqual(got, []int{aLast, bLast}) {
+		t.Errorf("get_content tab ids = %v, want %v (each session's own last tab)", got, []int{aLast, bLast})
+	}
+}
+
+// TestLockTabWithoutTabIDIsSessionScoped: a lock_tab that lets the
+// extension resolve the visible tab is recorded in the calling session's
+// entry only — the extension is shared, the lock it produced is not.
+func TestLockTabWithoutTabIDIsSessionScoped(t *testing.T) {
+	te := startTabbedExtension(t)
+	s := newTestServer()
+	te.connect(t, s)
+	ctxA, ctxB := leaseSessionCtx(s, "vis-A"), leaseSessionCtx(s, "vis-B")
+
+	res, err := s.handleLockTab(ctxA, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Name: "lock_tab"},
+	})
+	if err != nil {
+		t.Fatalf("lock_tab without tab_id unexpected error: %v", err)
+	}
+	want := "Tab locked: 55 (Locked — https://locked.example/). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it."
+	if got := toolText(t, res); got != want {
+		t.Errorf("lock_tab without tab_id text = %q, want %q", got, want)
+	}
+	if got := s.lockedTab("vis-A"); got != 55 {
+		t.Errorf(`lockedTab(vis-A) = %d after its lock_tab, want 55`, got)
+	}
+	if got := s.lockedTab("vis-B"); got != 0 {
+		t.Errorf(`lockedTab(vis-B) = %d after A's lock_tab, want 0 (not shared)`, got)
+	}
+	if got := s.lockedTab(""); got != 0 {
+		t.Errorf(`lockedTab("") = %d after a session's lock_tab, want 0 (not stored under "")`, got)
+	}
+
+	// On the wire only A is confined; B falls through to the active-tab
+	// query, which the stub answers unparseably (tab 0), and B's new_tab
+	// is not refused.
+	drainFrames(te)
+	contentAsText(t, s, ctxA, nil)
+	contentAsText(t, s, ctxB, nil)
+	if got := wireTabIDs(t, te.frames, "get_content", 2); !reflect.DeepEqual(got, []int{55, 0}) {
+		t.Errorf("get_content tab ids = %v, want [55 0] (A confined to its lock, B free)", got)
+	}
+	if got := newTabAsText(t, s, ctxB, "https://b.example/free"); strings.HasPrefix(got, "Error") {
+		t.Errorf("B's new_tab under A's lock = %q, want it allowed", got)
+	}
+}
+
+// TestReadsNeverCreateTabStateEntries pins the other half of the
+// boundedness rule with the read accessors themselves: every read path —
+// lockedTab, lastTab, a non-writing withTabState, getActiveTabID with or
+// without a local answer — leaves a session without state entry-less, and
+// a session whose entry was deleted (lock, then unlock) is not brought
+// back by later reads.
+func TestReadsNeverCreateTabStateEntries(t *testing.T) {
+	// No extension: the active-tab fallback fails, and the reads must
+	// still not write.
+	s := newTestServer()
+
+	const readers = 200
+	for i := 0; i < readers; i++ {
+		key := fmt.Sprintf("fresh-%d", i)
+		ctx := leaseSessionCtx(s, key)
+		if got := s.lockedTab(key); got != 0 {
+			t.Fatalf("lockedTab(%q) = %d for a session that never wrote, want 0", key, got)
+		}
+		if got := s.lastTab(key); got != 0 {
+			t.Fatalf("lastTab(%q) = %d for a session that never wrote, want 0", key, got)
+		}
+		s.withTabState(key, func(locked, last int) (int, int) { return locked, last })
+		for _, args := range []map[string]any{{"tab_id": float64(0)}, {"tab_id": float64(9)}, nil} {
+			_, _ = s.getActiveTabID(ctx, args)
+		}
+	}
+	if got := len(s.tabStates); got != 0 {
+		t.Errorf("after %d sessions of pure reads the tab-state map holds %d entries, want 0", readers, got)
+	}
+
+	// A lock-only session's entry is deleted by its unlock and stays
+	// deleted through later reads of every kind.
+	ctx := leaseSessionCtx(s, "gone")
+	lockSessionTab(t, s, ctx, 3)
+	if got := len(s.tabStates); got != 1 {
+		t.Fatalf("a locked session must occupy exactly one entry, got %d", got)
+	}
+	if got := unlockAsText(t, s, ctx); got != "Tab unlocked (was 3). navigate opens new tabs again." {
+		t.Fatalf("unlock_tab text = %q", got)
+	}
+	_ = s.lockedTab("gone")
+	_ = s.lastTab("gone")
+	s.withTabState("gone", func(locked, last int) (int, int) { return locked, last })
+	_, _ = s.getActiveTabID(ctx, map[string]any{"tab_id": float64(1)})
+	_, _ = s.getActiveTabID(ctx, nil)
+	if got := len(s.tabStates); got != 0 {
+		t.Errorf("reads on a session whose entry was deleted brought it back: %d entries, want 0", got)
+	}
+}
+
+// TestWithTabStateRunsFnUnderLock pins the contract the compound decisions
+// rely on: fn executes while s.mu is held — a check-then-assign cannot
+// interleave with another handler's — and the mutex is released again. The
+// TryLock calls are the observation itself (the only legitimate use of
+// TryLock: asserting that a callback does, and the caller afterwards does
+// not, hold the mutex).
+func TestWithTabStateRunsFnUnderLock(t *testing.T) {
+	s := newTestServer()
+	s.setLastTab("held", 7)
+
+	var heldInside bool
+	var seenLocked, seenLast int
+	s.withTabState("held", func(locked, last int) (int, int) {
+		heldInside = !s.mu.TryLock()
+		seenLocked, seenLast = locked, last
+		return 42, last
+	})
+	if seenLocked != 0 || seenLast != 7 {
+		t.Errorf("fn saw (locked, last) = (%d, %d), want (0, 7)", seenLocked, seenLast)
+	}
+	if !heldInside {
+		t.Fatal("withTabState ran fn without holding s.mu: TryLock succeeded inside fn")
+	}
+	if locked, last := s.lockedTab("held"), s.lastTab("held"); locked != 42 || last != 7 {
+		t.Errorf("after withTabState: (locked, last) = (%d, %d), want (42, 7)", locked, last)
+	}
+	if !s.mu.TryLock() {
+		t.Fatal("withTabState returned without releasing s.mu")
+	}
+	s.mu.Unlock()
+}
+
+// TestTabStateAccessorsKeepTheOtherField: the two halves of an entry are
+// written through different accessors, and each must leave the other alone
+// — setLockedTab keeps the remembered last tab, setLastTab keeps the lock.
+func TestTabStateAccessorsKeepTheOtherField(t *testing.T) {
+	s := newTestServer()
+	s.setLastTab("both", 9)
+	s.setLockedTab("both", 4)
+	if locked, last := s.lockedTab("both"), s.lastTab("both"); locked != 4 || last != 9 {
+		t.Errorf("after setLastTab(9) + setLockedTab(4): (locked, last) = (%d, %d), want (4, 9)", locked, last)
+	}
+	s.setLastTab("both", 10)
+	if locked, last := s.lockedTab("both"), s.lastTab("both"); locked != 4 || last != 10 {
+		t.Errorf("after setLastTab(10) under a lock: (locked, last) = (%d, %d), want (4, 10)", locked, last)
 	}
 }
