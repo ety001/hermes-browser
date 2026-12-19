@@ -49,7 +49,8 @@ P2-3 起 `lock_tab` 只写 Go 侧的会话状态。扩展的 `lock_tab` / `unloc
 
 - **所有**内容类/导航类命令被 pin 到锁定 tab，即使显式传了别的 tab_id（lock 覆盖，不拒绝）。
 - `new_tab` 在锁定期间被拒（`TAB_LOCKED`，P2-3 起由 server 在 handler 内拒绝）；navigate 在锁定 tab 内加载。
-- 锁定的 tab 被关闭时：扩展侧自动释放（background.js:432-439）；Go 侧会话锁由 sendCmd 在响应判定路由 tab 已不存在时释放（P2-3，判定码见 server.go `tabGoneOnTheWire`——扩展实际不发计划假设的 `TAB_CLOSED`）。
+- 锁定的 tab 被关闭时：扩展侧自动释放（background.js:432-439）；Go 侧会话锁由 `sendCmd` 释放（P2-3，`releaseLockIfTabGone`）：命令正好路由到本会话锁定的 tab 且以错误应答时，`TAB_NOT_FOUND` / `NO_TAB` 直接释放；其它任何错误码再向扩展发一次 `list_tabs` 核实——锁定 tab 不在列表里才释放，仍在列表里或 `list_tabs` 失败则保留。判定只看错误码与扩展的 tab 列表，不读消息文本（与 Chrome 的语言无关；扩展实际不发计划假设的 `TAB_CLOSED`）。每条落在锁定 tab 上的失败命令至多多这一次往返；调用方这一次仍看到自己的错误，下一次操作才解析到活 tab。
+- 不带 `tab_id` 的 `lock_tab` 取 `list_tabs` 中第一个 `active` 项（P2-3 起由 server 解析）；列表不带窗口 / 焦点信息，多窗口时不保证是焦点窗口的可见 tab（与 `getActiveTabID` 的回退同口径）。
 - **不加锁时**：工具 schema 未暴露 `tab_id` 参数（除 tab 管理类），所有内容操作落到激活 tab 或本会话的 lastTab（见 §2）。
 
 ### 3.2 后台（非激活）tab 能力矩阵（实测验证）
@@ -136,7 +137,7 @@ FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同
 | `NAVIGATION_ERROR` | protocol.go | 导航失败 | 检查 URL/网络/登录态 |
 | `JS_EXECUTION_ERROR` | protocol.go | JS 抛错（含页面 CSP/Trusted Types 拒绝 eval） | 换静态注入工具（get_field_state / resync_input / get_content） |
 | `TAB_NOT_FOUND` | protocol.go | tab_id 不存在 | 重新 list_tabs |
-| `TAB_CLOSED` | protocol.go | tab 已关闭 | 换 tab |
+| `TAB_CLOSED` | protocol.go（常量仍在；扩展从不发出——已关闭的 tab 以 `UNKNOWN` / `JS_EXECUTION_ERROR` 出现，见 §3.1） | tab 已关闭 | 换 tab |
 | `NO_EXTENSION_CONNECTED` | protocol.go | 扩展未连接（含断连瞬间/重启重连窗口 5-10s） | 检查扩展弹窗连接状态，稍后重试 |
 | `PERMISSION_DENIED` | protocol.go | 权限不足/受限页面（chrome:// 等无法注入） | 换普通 http(s) 页面 |
 | `UNKNOWN_METHOD` | protocol.go | 未知命令 | 校验方法名 |

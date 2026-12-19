@@ -400,7 +400,7 @@ Pure server state (internal/lease + internal/mcp/lease_tools.go): these four nev
 | `NAVIGATION_ERROR` | Page navigation failed | Check URL, network, login |
 | `JS_EXECUTION_ERROR` | JavaScript threw (incl. page CSP/Trusted Types rejecting eval, e.g. Gemini) | Use static-injection tools instead (`get_content`, `get_field_state`, `resync_input`) |
 | `TAB_NOT_FOUND` | Tab ID doesn't exist | Run `list_tabs` to refresh |
-| `TAB_CLOSED` | Tab was closed | Use a different tab |
+| `TAB_CLOSED` | Tab was closed (a protocol constant the extension never emits) | Use a different tab |
 | `NO_EXTENSION_CONNECTED` | Extension disconnected (also during its 1-30s reconnect window) | Check popup connection status, retry shortly |
 | `PERMISSION_DENIED` | Restricted page (chrome:// etc. cannot be injected) | Use a regular http(s) page |
 | `TAB_NOT_VISIBLE` | `screenshot` target is not the visible tab of its window (never auto-activates) | `switch_tab` first |
