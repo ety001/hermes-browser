@@ -27,7 +27,7 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 - 不做多浏览器 profile / 多实例管理（一个 server 绑定一个 Chrome 的一个 Extension）。
 - 不做人机验证绕过。
-- 当前不提供 per-client 会话隔离（lock 是浏览器级全局，见 DESIGN.md §4）。
+- 不做同一 tab 上并发写的互斥（两个会话锁定同一个 tab 的写交错不做仲裁，见 DESIGN.md §4.2 与 PLAN-INPUT-LEASE.md OQ2）。
 - 不做后台 tab 截图（captureVisibleTab 平台限制，见 DESIGN.md §3.2）。
 
 ## 2. 工具清单（23 个，与 internal/mcp/server.go 的 registerTools() 注册一致）
@@ -40,10 +40,12 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 |------|------|------|------|
 | `list_tabs` | — | `[{id,url,title,active}]` | lock 免疫 |
 | `switch_tab` | `tab_id`（必填，number 或含科学计数法的字符串） | `{switched,url,title}` | 使目标 tab 成为窗口可见 tab |
-| `new_tab` | `url?` | `{tab_id,url,title}` | 有 lock 时报 `TAB_LOCKED` |
-| `close_tab` | `tab_id?` | `{closed}` | 省略 = 关当前激活 tab |
-| `lock_tab` | `tab_id?` | `{locked,tab_id,url,title}` | 省略 = 锁当前可见 tab；**浏览器级全局** |
-| `unlock_tab` | — | `{locked,previous_tab_id}` | lock 免疫 |
+| `new_tab` | `url?` | `{tab_id,url,title}` | 本会话有 lock 时报 `TAB_LOCKED`（server 侧拒绝） |
+| `close_tab` | `tab_id?` | `{closed}` | 省略 / `tab_id: 0` = 关当前激活 tab（本会话有 lock 时为锁定的 tab，见 DESIGN.md §2 优先级链） |
+| `lock_tab` | `tab_id?` | `{locked,tab_id,url,title}` | 省略 = server 用 `list_tabs` 的 active 项解析可见 tab；**按 MCP 会话隔离**（见下） |
+| `unlock_tab` | — | `{locked,previous_tab_id}` | lock 免疫；只影响本会话的锁 |
+
+**`lock_tab` / `unlock_tab` / `navigate` / `new_tab` 的按会话语义**（P2-2 / P2-3）：tab 锁与"最近打开的 tab"（lastTab）都是 **server 侧按 MCP 会话**的状态——每个 MCP 会话只看自己的锁与 lastTab，互不影响；无 MCP 会话身份的调用方共享一项（行为与旧版全局一致）。server 不再把锁同步给扩展：扩展自己的 `lock_tab` / `unlock_tab` 命令是 **legacy**，仅在扩展每次连接时被 server 发的一次 `unlock_tab` 清除旧版本同步的遗留锁（正常部署下扩展侧锁恒为 0）。锁定的 tab 被关闭时由 server 清锁（判定方式见 docs/DESIGN.md §3.1）。
 
 ### 导航与截图（Background 直处理）
 
@@ -85,9 +87,21 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 ### 前台输入租约（Server 内，不经扩展）
 
-四个 `input_lease_*` 工具是纯 server 内状态（internal/lease + internal/mcp/lease_tools.go）：不向扩展发任何 WS 命令，扩展断连时仍可用。语义与设计全案见 docs/DESIGN.md §4.3 与 docs/PLAN-INPUT-LEASE.md。
+四个 `input_lease_*` 工具是纯 server 内状态（internal/lease + internal/mcp/lease_tools.go）：不向扩展发任何 WS 命令，扩展断连时仍可用。语义与设计全案见 docs/DESIGN.md §4.3 / §4.4 与 docs/PLAN-INPUT-LEASE.md。
 
-当前 `input_lease.mode` 默认 `off`：无强制检查（前台变更类工具不被拒绝），但工具与 CLI 完全可用。advisory / strict 的强制钩子代码已随 PLAN-INPUT-LEASE.md 的 P2-4 落地（`internal/mcp/lease_enforce.go`），把配置的 `mode` 切到 advisory / strict 并重启即生效；44.3 目前仍是 `off`。
+#### `input_lease.mode`：三种强制模式（P2-4 已落地，默认 `off`）
+
+`mode` 决定四个**前台变更工具**（`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`，`tab_id: 0` 即可见 tab）被**非持有者**调用时的行为。持有者调用、读类工具（screenshot / list_tabs / get_cookies）与后台通道工具（get_content、click 等）在三种模式下行为完全相同——无警告、无日志、无额外往返。
+
+| mode | 非持有者调用前台变更工具 | `[input_lease]` 日志 |
+|------|------|------|
+| `off`（默认） | 照常执行，行为与没有租约系统完全相同 | 无 |
+| `advisory` | 照常执行；响应**末尾**追加警告——他人持有时 `Warning [LEASE_HELD]: holder=… purpose=… expires_in_s=…`，无人持有时 `Warning [LEASE_REQUIRED]: the input lease is not held by this session; strict mode would reject <tool>`（工具自身文本逐字节不变） | 每次判定一行，`verdict=warn` |
+| `strict` | **不执行**——无人持有时 `Error [LEASE_REQUIRED]: acquire the input lease before <tool>`；他人持有时 `Error [LEASE_HELD]: holder=… purpose=… expires_in_s=…` | 每次判定一行，`verdict=reject` / `reject_required` |
+
+- 被拒的调用不产生任何工具命令（`close_tab` 判定可见性所需的一次 `list_tabs` 除外——目标为 0、持有者与 off 模式下都没有这次往返）；无法判定可见性（扩展未连接、list_tabs 失败、无 active 项）按可见处理。
+- 日志行写到 server 的 stderr，格式 `[input_lease] mode=<m> tool=<t> session=<s> verdict=<v> holder=<h> purpose=<p> expires_in_s=<n>`：字段顺序固定、一条判定一个物理行，值是裸 token 或 JSON 字符串字面量（读法见 docs/OPERATIONS.md §3.7，权威定义见 PLAN-INPUT-LEASE.md §11.4 P2-4 执行记录）。归因注意：`session=` 是 mcp-go 会话 ID，不指名客户端；**纯 CLI 取得的租约对任何 MCP 会话都算非持有者**——混用 MCP 与 CLI 时按 PLAN-INPUT-LEASE.md §3.2 的混合流程（MCP acquire → CLI `lease adopt`）。
+- 44.3 目前 `mode` 未配置（即 `off`，2026-12-19 的 `129cc90` 构建）；切 advisory / strict 的操作步骤见 docs/OPERATIONS.md §4。
 
 | 工具 | 参数 | 成功返回 | 失败返回 |
 |------|------|---------|---------|
