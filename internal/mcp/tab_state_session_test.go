@@ -794,7 +794,9 @@ func TestLockTabWithoutTabIDIsSessionScoped(t *testing.T) {
 // lockedTab, lastTab, a non-writing withTabState, getActiveTabID with or
 // without a local answer — leaves a session without state entry-less, and
 // a session whose entry was deleted (lock, then unlock) is not brought
-// back by later reads.
+// back by later reads. The map is counted after EACH read path on its own:
+// a withTabState that follows a read accessor would sweep an empty entry
+// the accessor created, so one count at the end would hide it.
 func TestReadsNeverCreateTabStateEntries(t *testing.T) {
 	// No extension: the active-tab fallback fails, and the reads must
 	// still not write.
@@ -803,13 +805,20 @@ func TestReadsNeverCreateTabStateEntries(t *testing.T) {
 	const readers = 200
 	for i := 0; i < readers; i++ {
 		key := fmt.Sprintf("fresh-%d", i)
-		ctx := leaseSessionCtx(s, key)
 		if got := s.lockedTab(key); got != 0 {
 			t.Fatalf("lockedTab(%q) = %d for a session that never wrote, want 0", key, got)
 		}
 		if got := s.lastTab(key); got != 0 {
 			t.Fatalf("lastTab(%q) = %d for a session that never wrote, want 0", key, got)
 		}
+	}
+	if got := len(s.tabStates); got != 0 {
+		t.Errorf("after %d sessions of lockedTab/lastTab reads the tab-state map holds %d entries, want 0", readers, got)
+	}
+
+	for i := 0; i < readers; i++ {
+		key := fmt.Sprintf("fresh-%d", i)
+		ctx := leaseSessionCtx(s, key)
 		boundedCall(t, "withTabState identity read", func() {
 			s.withTabState(key, func(locked, last int) (int, int) { return locked, last })
 		})
@@ -818,7 +827,7 @@ func TestReadsNeverCreateTabStateEntries(t *testing.T) {
 		}
 	}
 	if got := len(s.tabStates); got != 0 {
-		t.Errorf("after %d sessions of pure reads the tab-state map holds %d entries, want 0", readers, got)
+		t.Errorf("after %d sessions of withTabState/getActiveTabID reads the tab-state map holds %d entries, want 0", readers, got)
 	}
 
 	// A lock-only session's entry is deleted by its unlock and stays
@@ -831,15 +840,21 @@ func TestReadsNeverCreateTabStateEntries(t *testing.T) {
 	if got := unlockAsText(t, s, ctx); got != "Tab unlocked (was 3). navigate opens new tabs again." {
 		t.Fatalf("unlock_tab text = %q", got)
 	}
+	if got := len(s.tabStates); got != 0 {
+		t.Fatalf("a lock-only session's unlock must delete its entry: %d entries, want 0", got)
+	}
 	_ = s.lockedTab("gone")
 	_ = s.lastTab("gone")
+	if got := len(s.tabStates); got != 0 {
+		t.Errorf("lockedTab/lastTab reads on a session whose entry was deleted brought it back: %d entries, want 0", got)
+	}
 	boundedCall(t, "withTabState identity read after delete", func() {
 		s.withTabState("gone", func(locked, last int) (int, int) { return locked, last })
 	})
 	_, _ = s.getActiveTabID(ctx, map[string]any{"tab_id": float64(1)})
 	_, _ = s.getActiveTabID(ctx, nil)
 	if got := len(s.tabStates); got != 0 {
-		t.Errorf("reads on a session whose entry was deleted brought it back: %d entries, want 0", got)
+		t.Errorf("withTabState/getActiveTabID reads on a session whose entry was deleted brought it back: %d entries, want 0", got)
 	}
 }
 
