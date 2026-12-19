@@ -38,20 +38,43 @@ package mcp
 //	[input_lease] mode=<m> tool=<t> session=<s> verdict=<v> holder=<h> purpose=<p> expires_in_s=<n>
 //
 // mode ∈ {advisory, strict} (off never logs); verdict ∈ {warn, reject,
-// reject_required} — warn covers both advisory outcomes (holder= empty
+// reject_required} — warn covers both advisory outcomes (holder empty
 // distinguishes "nobody holds" from "someone else holds"), reject is strict
 // against a current holder (LEASE_HELD), reject_required is strict with no
-// lease held (LEASE_REQUIRED). session is sessionID(ctx) (empty for
+// lease held (LEASE_REQUIRED). session is sessionID(ctx) ("" for
 // session-less callers). holder / purpose / expires_in_s describe the
-// CURRENT lease — all empty / 0 when nobody holds. Values are rendered raw:
-// a holder or purpose containing a space blurs the key=value split, but
-// registrations in practice are identifiers (aws-sso-auth, gemini-brainstorm).
+// CURRENT lease — "" / "" / 0 when nobody holds.
+//
+// Machine parsing (leaseLogLine / leaseLogValue): after the "[input_lease]"
+// prefix come exactly seven key=value tokens separated by single spaces, in
+// the order above. A value is either
+//
+//	BARE  — non-empty, printable ASCII only, and no space, `"`, `=` or `\`,
+//	        so splitting on spaces and on the FIRST `=` is unambiguous
+//	        (aws-sso-auth, mcp-session-<uuid>, 120);
+//	or a JSON string literal (encoding/json, strconv.Unquote) — which is how
+//	    an empty value (""), anything with spaces / quotes / `=` / newlines /
+//	    non-ASCII, and an over-long value is written. holder and purpose are
+//	    free text from the client (the CLI's --purpose may contain spaces),
+//	    so a bare key=value split on the raw text was not parseable; a value
+//	    longer than leaseLogMaxValueRunes is cut to that many runes and
+//	    terminated by "…".
+//
+// Whatever the values contain, a verdict is one physical line (newlines are
+// escaped) shorter than 4 KiB and reaches the writer in a single Write, so
+// concurrent verdicts never interleave — on a regular file, a pipe
+// (PIPE_BUF) or a test buffer alike.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/ety001/hermes-browser/internal/lease"
 	"github.com/ety001/hermes-browser/internal/ws"
@@ -127,17 +150,95 @@ func leaseHeldStatusText(severity, holder, purpose string, expiresInSecs int) st
 		severity, holder, purpose, expiresInSecs)
 }
 
+// leaseLogMaxValueRunes caps the holder and purpose fields of a log line.
+// Two capped fields escape to well under 4 KiB even when every rune needs a
+// \uXXXX escape, which keeps a line within PIPE_BUF — the size up to which
+// a write to a pipe is atomic — so one Write per line really is one
+// uninterruptible line on every kind of stderr.
+const leaseLogMaxValueRunes = 256
+
 // logLeaseVerdict writes the single [input_lease] verdict line for one
 // non-holder foreground call (§3.6). Both advisory and strict log exactly
 // one line here; a holding caller and mode=off never reach it. Production
 // writes to stderr; tests inject s.leaseLogW to assert the lines.
+//
+// The whole line is handed to the writer in ONE Write, under s.leaseLogMu:
+// handler goroutines run concurrently (one per tool call), and a single
+// short write is what keeps two verdicts from interleaving — os.Stderr by
+// itself only guarantees that per write, and an injected test buffer not at
+// all. Nothing here waits on the lease or the extension.
 func (s *Server) logLeaseVerdict(mode, tool, session, verdict string, st lease.Status) {
 	w := s.leaseLogW
 	if w == nil {
 		w = os.Stderr
 	}
-	fmt.Fprintf(w, "[input_lease] mode=%s tool=%s session=%s verdict=%s holder=%s purpose=%s expires_in_s=%d\n",
-		mode, tool, session, verdict, st.Holder, st.Purpose, st.ExpiresInSecs)
+	line := leaseLogLine(mode, tool, session, verdict, st)
+	s.leaseLogMu.Lock()
+	defer s.leaseLogMu.Unlock()
+	_, _ = w.Write([]byte(line))
+}
+
+// leaseLogLine renders one [input_lease] verdict line (format at the top of
+// this file): the prefix and seven key=value tokens in a fixed order, every
+// field always present, terminated by a single newline.
+func leaseLogLine(mode, tool, session, verdict string, st lease.Status) string {
+	fields := []struct{ key, val string }{
+		{"mode", mode},
+		{"tool", tool},
+		{"session", session},
+		{"verdict", verdict},
+		{"holder", st.Holder},
+		{"purpose", st.Purpose},
+		{"expires_in_s", strconv.Itoa(st.ExpiresInSecs)},
+	}
+	var b strings.Builder
+	b.WriteString("[input_lease]")
+	for _, f := range fields {
+		b.WriteByte(' ')
+		b.WriteString(f.key)
+		b.WriteByte('=')
+		b.WriteString(leaseLogValue(f.val))
+	}
+	b.WriteByte('\n')
+	return b.String()
+}
+
+// leaseLogValue renders one field value so the line can be split on spaces
+// and on the first `=` without ambiguity: a non-empty run of printable ASCII
+// without space, `"`, `=` or `\` is written bare (aws-sso-auth); everything
+// else — the empty string, spaces, quotes, newlines, non-ASCII — as a JSON
+// string literal, which any JSON / strconv.Unquote reader decodes. A value
+// longer than leaseLogMaxValueRunes is cut to that many runes and terminated
+// by "…" before rendering. JSON string encoding of a string cannot fail;
+// the fallback only keeps the function total.
+func leaseLogValue(v string) string {
+	if utf8.RuneCountInString(v) > leaseLogMaxValueRunes {
+		v = string([]rune(v)[:leaseLogMaxValueRunes]) + "…"
+	}
+	if leaseLogBare(v) {
+		return v
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // <, > and & stay readable; the literal is still valid JSON
+	if err := enc.Encode(v); err != nil {
+		return `""`
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+// leaseLogBare reports whether v may be written without quoting.
+func leaseLogBare(v string) bool {
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c <= ' ' || c >= 0x7f || c == '"' || c == '=' || c == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 // appendLeaseWarning rides the advisory warning on the END of an executed

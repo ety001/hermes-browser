@@ -23,8 +23,14 @@ package mcp
 //   - TestFrontendLeaseNonHookToolsMatchOff — those 19 tools under advisory
 //     and strict, with nobody holding and with someone else holding: texts
 //     and wire frames byte-identical to off, zero [input_lease] lines.
-//   - TestFrontendLeaseLogLines — the [input_lease] line format, one line
-//     per verdict, none for off / holder / pre-hook rejections.
+//   - TestFrontendLeaseLogLines — one [input_lease] line per verdict, none
+//     for off / holder / pre-hook rejections, with the prescribed fields.
+//   - TestFrontendLeaseLogLineFormat, TestFrontendLeaseLogCarriesFreeText,
+//     TestFrontendLeaseLogIsOneWritePerLine,
+//     TestFrontendLeaseLogConcurrentVerdictsDoNotInterleave — the log line
+//     is machine-parseable (bare or JSON-string values, fixed field order,
+//     explicit "" and 0, 256-rune cap), reaches the writer as ONE Write per
+//     line, and concurrent verdicts never interleave.
 //   - TestFrontendLeaseCallSites — the go/parser guard: exactly four
 //     checkFrontendLease calls in non-test code, in the four handlers, with
 //     handleNavigate's call after the locked branch and close_tab's call
@@ -49,17 +55,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	wslib "github.com/coder/websocket"
-
 	"github.com/ety001/hermes-browser/internal/config"
+	"github.com/ety001/hermes-browser/internal/lease"
 	"github.com/ety001/hermes-browser/internal/ws"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 )
@@ -265,10 +271,112 @@ func textOf(res *mcplib.CallToolResult) string {
 // [input_lease] log line parsing
 // ---------------------------------------------------------------------------
 
-// leaseLogLineRe is the documented log format (the comment on
-// checkFrontendLease and §11.4's execution record are its source of truth).
-var leaseLogLineRe = regexp.MustCompile(
-	`^\[input_lease\] mode=([^ ]*) tool=([^ ]*) session=([^ ]*) verdict=([^ ]*) holder=([^ ]*) purpose=([^ ]*) expires_in_s=([0-9]+)$`)
+// leaseLogKeys is the documented field order of the [input_lease] line.
+var leaseLogKeys = []string{"mode", "tool", "session", "verdict", "holder", "purpose", "expires_in_s"}
+
+// parseLeaseLogLine parses one [input_lease] line with an implementation of
+// the documented grammar (top of lease_enforce.go) written independently of
+// leaseLogValue, so a renderer that drifts from the grammar cannot pass by
+// agreeing with its own parser: the prefix, then exactly the seven fields in
+// order, each `key=value`, where a value is BARE — non-empty, printable
+// ASCII without space, `"`, `=` or `\` — or a JSON string literal. Anything
+// else does not parse.
+func parseLeaseLogLine(line string) (map[string]string, error) {
+	const prefix = "[input_lease] "
+	if !strings.HasPrefix(line, prefix) {
+		return nil, fmt.Errorf("missing %q prefix", prefix)
+	}
+	if strings.ContainsAny(line, "\r\n") {
+		return nil, fmt.Errorf("embedded line break")
+	}
+	body, out := line[len(prefix):], map[string]string{}
+	for _, key := range leaseLogKeys {
+		tok, rest, ok := cutLeaseLogToken(body)
+		if !ok {
+			return nil, fmt.Errorf("field %s: line ends early or has a malformed token", key)
+		}
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok || k != key {
+			return nil, fmt.Errorf("expected field %s, got token %q", key, tok)
+		}
+		decoded, err := decodeLeaseLogValue(v)
+		if err != nil {
+			return nil, fmt.Errorf("field %s: %w", key, err)
+		}
+		out[key] = decoded
+		body = rest
+	}
+	if body != "" {
+		return nil, fmt.Errorf("trailing text %q after %s", body, leaseLogKeys[len(leaseLogKeys)-1])
+	}
+	return out, nil
+}
+
+// cutLeaseLogToken splits body into its first `key=value` token and the rest
+// (without the separating space). The key runs to the first `=`; a value
+// that starts with a quote runs to the closing quote of the JSON string
+// literal, escapes honoured; a bare value runs to the next space. A line
+// that ends on a space is malformed, like any other stray text.
+func cutLeaseLogToken(body string) (tok, rest string, ok bool) {
+	if body == "" {
+		return "", "", false
+	}
+	i := 0
+	for i < len(body) && body[i] != '=' && body[i] != ' ' {
+		i++
+	}
+	if i >= len(body) || body[i] != '=' {
+		return "", "", false // no key= at the start of the token
+	}
+	i++ // the '='
+	if i < len(body) && body[i] == '"' {
+		for i++; i < len(body) && body[i] != '"'; i++ {
+			if body[i] == '\\' {
+				i++
+			}
+		}
+		if i >= len(body) {
+			return "", "", false // unterminated literal
+		}
+		i++ // the closing quote
+	} else {
+		for i < len(body) && body[i] != ' ' {
+			i++
+		}
+	}
+	tok, rest = body[:i], body[i:]
+	if rest == "" {
+		return tok, "", true
+	}
+	if rest[0] != ' ' {
+		return "", "", false // text glued to a quoted literal
+	}
+	if len(rest) == 1 {
+		return "", "", false // the line ends on a space
+	}
+	return tok, rest[1:], true
+}
+
+// decodeLeaseLogValue decodes one value: a JSON string literal, or a bare
+// token that satisfies the bare rule.
+func decodeLeaseLogValue(v string) (string, error) {
+	if strings.HasPrefix(v, `"`) {
+		var s string
+		if err := json.Unmarshal([]byte(v), &s); err != nil {
+			return "", fmt.Errorf("not a JSON string literal: %q", v)
+		}
+		return s, nil
+	}
+	if v == "" {
+		return "", fmt.Errorf("an empty value must be written as \"\"")
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c <= ' ' || c >= 0x7f || c == '"' || c == '=' || c == '\\' {
+			return "", fmt.Errorf("bare value contains %q: %q", c, v)
+		}
+	}
+	return v, nil
+}
 
 func parseLeaseLog(t *testing.T, raw string) []map[string]string {
 	t.Helper()
@@ -276,15 +384,17 @@ func parseLeaseLog(t *testing.T, raw string) []map[string]string {
 	if raw == "" {
 		return out
 	}
-	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
-		m := leaseLogLineRe.FindStringSubmatch(line)
-		if m == nil {
-			t.Fatalf("[input_lease] log line does not match the documented format: %q", line)
+	if !strings.HasSuffix(raw, "\n") {
+		// A verdict split across physical lines (a raw newline inside a
+		// value) surfaces here: the log does not end on a line boundary.
+		t.Fatalf("[input_lease] log does not end with a newline: %q", raw)
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+		m, err := parseLeaseLogLine(line)
+		if err != nil {
+			t.Fatalf("[input_lease] log line %d does not match the documented format: %v (%q)", i+1, err, line)
 		}
-		out = append(out, map[string]string{
-			"mode": m[1], "tool": m[2], "session": m[3], "verdict": m[4],
-			"holder": m[5], "purpose": m[6], "expires_in_s": m[7],
-		})
+		out = append(out, m)
 	}
 	return out
 }
@@ -1440,5 +1550,287 @@ func TestFrontendLeaseStrictConcurrentSessionsNoRace(t *testing.T) {
 	}
 	if switchFrames != 0 {
 		t.Errorf("%d switch_tab frames on the wire, want 0 (rejected calls must not execute)", switchFrames)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// [input_lease] line: machine-parseable rendering (audit)
+// ---------------------------------------------------------------------------
+
+// TestFrontendLeaseLogLineFormat pins the exact text of the [input_lease]
+// line (grammar at the top of lease_enforce.go): fixed field order, every
+// field always present, bare values for plain identifiers and the empty
+// string / spaces / quotes / `=` / newlines / non-ASCII / over-long values
+// as JSON string literals, one physical line under 4 KiB.
+func TestFrontendLeaseLogLineFormat(t *testing.T) {
+	held := func(holder, purpose string, secs int) lease.Status {
+		return lease.Status{Held: true, Holder: holder, Purpose: purpose, ExpiresInSecs: secs}
+	}
+	cases := []struct {
+		name                         string
+		mode, tool, session, verdict string
+		st                           lease.Status
+		want                         string
+	}{
+		{"bare identifiers stay bare", "advisory", "switch_tab", "sess-B", "warn",
+			held("aws-sso-auth", "auth", 120),
+			"[input_lease] mode=advisory tool=switch_tab session=sess-B verdict=warn holder=aws-sso-auth purpose=auth expires_in_s=120\n"},
+		{"nobody holds: explicit empty strings and 0", "strict", "navigate", "sess-B", "reject_required", lease.Status{},
+			`[input_lease] mode=strict tool=navigate session=sess-B verdict=reject_required holder="" purpose="" expires_in_s=0` + "\n"},
+		{"session-less caller: session=\"\"", "advisory", "new_tab", "", "warn", lease.Status{},
+			`[input_lease] mode=advisory tool=new_tab session="" verdict=warn holder="" purpose="" expires_in_s=0` + "\n"},
+		{"an mcp-go session id is bare", "advisory", "new_tab", "mcp-session-3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b", "warn", lease.Status{},
+			`[input_lease] mode=advisory tool=new_tab session=mcp-session-3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b verdict=warn holder="" purpose="" expires_in_s=0` + "\n"},
+		{"spaces make a JSON string literal", "advisory", "close_tab", "sess-B", "warn",
+			held("aws sso auth", "renew at 09:00", 300),
+			`[input_lease] mode=advisory tool=close_tab session=sess-B verdict=warn holder="aws sso auth" purpose="renew at 09:00" expires_in_s=300` + "\n"},
+		{"a quote or an equals sign alone is quoted", "advisory", "close_tab", "sess-B", "warn",
+			held(`say"hi`, `a=b`, 1),
+			`[input_lease] mode=advisory tool=close_tab session=sess-B verdict=warn holder="say\"hi" purpose="a=b" expires_in_s=1` + "\n"},
+		{"a lone backslash is quoted", "advisory", "close_tab", "sess-B", "warn",
+			held(`a\b`, `c`, 1),
+			`[input_lease] mode=advisory tool=close_tab session=sess-B verdict=warn holder="a\\b" purpose=c expires_in_s=1` + "\n"},
+		{"newline, tab and control characters are escaped", "strict", "switch_tab", "sess-B", "reject",
+			held("cli-driver", "gemini brainstorm: type \"hello world\"\nsecond line\ttab\x01", 120),
+			"[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=cli-driver purpose=\"gemini brainstorm: type \\\"hello world\\\"\\nsecond line\\ttab\\u0001\" expires_in_s=120\n"},
+		{"non-ASCII is quoted and stays readable", "strict", "switch_tab", "sess-B", "reject",
+			held("AWS续期", "sso@44.3:续期", 5),
+			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder="AWS续期" purpose="sso@44.3:续期" expires_in_s=5` + "\n"},
+		{"HTML characters inside a quoted value are not \\u-escaped", "strict", "switch_tab", "sess-B", "reject",
+			held("h", "<b> & </b>", 1),
+			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=h purpose="<b> & </b>" expires_in_s=1` + "\n"},
+		{"HTML characters in a bare value stay bare", "strict", "switch_tab", "sess-B", "reject",
+			held("h", "<b>&</b>", 1),
+			"[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=h purpose=<b>&</b> expires_in_s=1\n"},
+		{"over-long values are cut to 256 runes and end with …", "strict", "switch_tab", "sess-B", "reject",
+			held(strings.Repeat("x", 300), strings.Repeat("y", 5000), 1),
+			"[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=\"" + strings.Repeat("x", 256) + "…\" purpose=\"" + strings.Repeat("y", 256) + "…\" expires_in_s=1\n"},
+		{"exactly 256 runes is not cut", "strict", "switch_tab", "sess-B", "reject",
+			held(strings.Repeat("z", 256), "p", 1),
+			"[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=" + strings.Repeat("z", 256) + " purpose=p expires_in_s=1\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := leaseLogLine(c.mode, c.tool, c.session, c.verdict, c.st)
+			if got != c.want {
+				t.Fatalf("line =\n%q\nwant\n%q", got, c.want)
+			}
+			if n := strings.Count(got, "\n"); n != 1 || !strings.HasSuffix(got, "\n") {
+				t.Errorf("line holds %d newlines, want exactly one, terminating the line", n)
+			}
+			if len(got) >= 4096 {
+				t.Errorf("line is %d bytes, want < 4096 (PIPE_BUF)", len(got))
+			}
+			m, err := parseLeaseLogLine(strings.TrimSuffix(got, "\n"))
+			if err != nil {
+				t.Fatalf("the documented grammar does not parse the rendered line: %v", err)
+			}
+			cut := func(v string) string {
+				r := []rune(v)
+				if len(r) > 256 {
+					return string(r[:256]) + "…"
+				}
+				return v
+			}
+			for k, want := range map[string]string{
+				"mode": c.mode, "tool": c.tool, "session": c.session, "verdict": c.verdict,
+				"holder": cut(c.st.Holder), "purpose": cut(c.st.Purpose),
+				"expires_in_s": strconv.Itoa(c.st.ExpiresInSecs),
+			} {
+				if m[k] != want {
+					t.Errorf("parsed field %s = %q, want %q", k, m[k], want)
+				}
+			}
+		})
+	}
+
+	// Round trip: whatever the text, the line parses and decodes back to
+	// the original values (invalid UTF-8 becomes U+FFFD, as JSON does).
+	for _, v := range []string{
+		"", " ", "  leading and trailing  ", "tab\there", "line\nbreak", "a=b", `quote"`, `back\slash`,
+		"\x00\x01\x1f", "del\x7fchar", "中文", "emoji 🚀", "ideographic space　here", "line sep here",
+		"bidi \u202eoverride", "((()))", "#comment", "%percent%encoded", strings.Repeat("w", 255),
+	} {
+		line := leaseLogLine("advisory", "new_tab", "s", "warn", held(v, v+" ", 7))
+		m, err := parseLeaseLogLine(strings.TrimSuffix(line, "\n"))
+		if err != nil {
+			t.Errorf("value %q: the rendered line does not parse: %v (%q)", v, err, line)
+			continue
+		}
+		if m["holder"] != v || m["purpose"] != v+" " {
+			t.Errorf("value %q did not round-trip: holder=%q purpose=%q", v, m["holder"], m["purpose"])
+		}
+	}
+
+	// The parser rejects what the renderer must never produce.
+	for _, bad := range []string{
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder= purpose= expires_in_s=7`,           // bare empty
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder="a purpose="b" expires_in_s=7`,      // unterminated literal
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a b purpose=c expires_in_s=7`,       // bare value with a space
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a=b purpose=c expires_in_s=7`,       // bare `=`
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a"b purpose=c expires_in_s=7`,       // bare quote
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a\b purpose=c expires_in_s=7`,       // bare backslash
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a«b purpose=c expires_in_s=7`,       // bare non-ASCII
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a purpose=c expires_in_s=7 extra=1`, // trailing field
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a purpose=c`,                        // field missing
+		`[input_lease] mode=advisory session=s verdict=warn tool=new_tab holder=a purpose=c expires_in_s=7`,         // field order
+		`[input-lease] mode=advisory tool=new_tab session=s verdict=warn holder=a purpose=c expires_in_s=7`,         // prefix
+		"[input_lease] mode=advisory tool=new_tab\nsession=s verdict=warn holder=a purpose=c expires_in_s=7",        // embedded newline
+		`[input_lease] mode=advisory tool=new_tab session=s verdict=warn holder=a purpose=c expires_in_s=7 `,        // trailing space
+	} {
+		if _, err := parseLeaseLogLine(bad); err == nil {
+			t.Errorf("parser accepted a malformed line: %q", bad)
+		}
+	}
+}
+
+// TestFrontendLeaseLogCarriesFreeText drives a verdict for a lease whose
+// holder and purpose contain spaces, quotes, an equals sign, a tab and a
+// newline — what the CLI's --purpose may carry — and shows the log line
+// survives as ONE physical line that parses back to exactly those strings
+// (the pre-audit renderer left spaces raw and split the line at the newline).
+func TestFrontendLeaseLogCarriesFreeText(t *testing.T) {
+	s, logBuf := leaseEnforceServer(t, "advisory")
+	ext := startEnforceExtension(t)
+	ext.connect(t, s)
+	holder, purpose := `aws-sso "auth" = 44.3`, "renew\ttokens\nfor profile=admin"
+	if _, err := s.leases.Acquire(context.Background(), holder, purpose, "sess-A", 300, 0); err != nil {
+		t.Fatalf("register the lease: %v", err)
+	}
+	caller := leaseSessionCtx(s, "sess-B")
+
+	ext.drain()
+	logBuf.Reset()
+	res, err := callRegisteredTool(s, caller, "switch_tab", map[string]any{"tab_id": float64(77)})
+	if err != nil {
+		t.Fatalf("switch_tab: %v", err)
+	}
+	warn := fmt.Sprintf("Warning [LEASE_HELD]: holder=%s purpose=%s expires_in_s=300", holder, purpose)
+	expectText(t, "switch_tab text", textOf(res), offTexts["switch_tab"]+"\n\n"+warn)
+
+	raw := logBuf.String()
+	if n := strings.Count(raw, "\n"); n != 1 {
+		t.Errorf("the verdict took %d physical lines, want exactly one: %q", n, raw)
+	}
+	expectLogLine(t, "switch_tab", parseLeaseLog(t, raw), map[string]string{
+		"mode": "advisory", "tool": "switch_tab", "session": "sess-B", "verdict": "warn",
+		"holder": holder, "purpose": purpose, "expires_in_s": "300",
+	})
+	wantTail := `holder="aws-sso \"auth\" = 44.3" purpose="renew\ttokens\nfor profile=admin" expires_in_s=300` + "\n"
+	if !strings.HasSuffix(raw, wantTail) {
+		t.Errorf("log tail = %q, want %q", raw[len(raw)-len(wantTail):], wantTail)
+	}
+}
+
+// writeRecorder records every Write call separately and has no locking of
+// its own: it shows how many writes a verdict took and, under -race, whether
+// the hook serialises concurrent writers.
+type writeRecorder struct{ writes []string }
+
+func (r *writeRecorder) Write(p []byte) (int, error) {
+	r.writes = append(r.writes, string(p))
+	return len(p), nil
+}
+
+// TestFrontendLeaseLogIsOneWritePerLine: every verdict reaches the writer
+// as a single Write holding exactly one complete line — what keeps lines
+// from interleaving on a pipe (PIPE_BUF) or in a non-thread-safe sink.
+func TestFrontendLeaseLogIsOneWritePerLine(t *testing.T) {
+	s, _ := leaseEnforceServer(t, "advisory")
+	ext := startEnforceExtension(t)
+	ext.connect(t, s)
+	rec := &writeRecorder{}
+	s.leaseLogW = rec
+	other := leaseSessionCtx(s, "sess-A")
+	leaseCall(t, s, other, "input_lease_acquire",
+		map[string]any{"holder": "aws-sso", "purpose": "two words"})
+	calls := []struct {
+		ctx  context.Context
+		tool string
+	}{
+		{leaseSessionCtx(s, "sess-B"), "switch_tab"},
+		{nil, "new_tab"}, // session-less
+		{leaseSessionCtx(s, "sess-C"), "navigate"},
+	}
+	for _, c := range calls {
+		if _, err := callRegisteredTool(s, c.ctx, c.tool, enumArgs[c.tool]); err != nil {
+			t.Fatalf("%s: %v", c.tool, err)
+		}
+	}
+	if len(rec.writes) != len(calls) {
+		t.Fatalf("%d Write calls for %d verdicts, want one per verdict: %q", len(rec.writes), len(calls), rec.writes)
+	}
+	for i, w := range rec.writes {
+		if !strings.HasSuffix(w, "\n") || strings.Count(w, "\n") != 1 {
+			t.Errorf("write %d is not one complete line: %q", i, w)
+			continue
+		}
+		m, err := parseLeaseLogLine(strings.TrimSuffix(w, "\n"))
+		if err != nil {
+			t.Errorf("write %d does not parse: %v (%q)", i, err, w)
+			continue
+		}
+		if m["tool"] != calls[i].tool || m["purpose"] != "two words" {
+			t.Errorf("write %d = %v, want tool %s and the spaced purpose decoded", i, m, calls[i].tool)
+		}
+	}
+}
+
+// TestFrontendLeaseLogConcurrentVerdictsDoNotInterleave hammers the hook
+// from many sessions at once into a recorder that is not safe for
+// concurrent use: the hook's own serialisation must keep every Write one
+// complete parseable line (and -race must stay clean).
+func TestFrontendLeaseLogConcurrentVerdictsDoNotInterleave(t *testing.T) {
+	s, _ := leaseEnforceServer(t, "advisory")
+	ext := startEnforceExtension(t)
+	ext.connect(t, s)
+	rec := &writeRecorder{}
+	s.leaseLogW = rec
+	tools := s.MCPServer().ListTools()
+
+	const workers, iters = 16, 8
+	var (
+		wg  sync.WaitGroup
+		f   failureRecorder
+		req = mcplib.CallToolRequest{Params: mcplib.CallToolParams{Name: "switch_tab", Arguments: map[string]any{"tab_id": float64(77)}}}
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			defer f.recoverPanic(w + 1)
+			ctx := leaseSessionCtx(s, fmt.Sprintf("race-%d", w))
+			for i := 0; i < iters; i++ {
+				if res, err := tools["switch_tab"].Handler(ctx, req); err != nil {
+					f.add("worker %d: %v", w, err)
+					return
+				} else if txt, ok := resultText(res); !ok || !strings.HasSuffix(txt, fmt.Sprintf(leaseWarnFormat, "switch_tab")) {
+					f.add("worker %d iter %d: text %q", w, i, txt)
+					return
+				}
+			}
+		}(w)
+	}
+	joinGoroutines(t, &wg, "concurrent lease verdicts")
+	f.report(t)
+
+	if len(rec.writes) != workers*iters {
+		t.Fatalf("%d Write calls for %d verdicts, want one per verdict", len(rec.writes), workers*iters)
+	}
+	sessions := map[string]int{}
+	for i, w := range rec.writes {
+		if !strings.HasSuffix(w, "\n") || strings.Count(w, "\n") != 1 {
+			t.Errorf("write %d is not one complete line: %q", i, w)
+			continue
+		}
+		m, err := parseLeaseLogLine(strings.TrimSuffix(w, "\n"))
+		if err != nil {
+			t.Errorf("write %d does not parse: %v (%q)", i, err, w)
+			continue
+		}
+		sessions[m["session"]]++
+	}
+	if len(sessions) != workers {
+		t.Errorf("%d distinct sessions logged, want %d", len(sessions), workers)
 	}
 }

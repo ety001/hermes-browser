@@ -36,6 +36,10 @@ type Server struct {
 	// It is touched only on a non-holder verdict in advisory / strict:
 	// mode=off and a holding caller never reach the log.
 	leaseLogW io.Writer
+	// leaseLogMu serialises the hook's writes to leaseLogW so that one
+	// verdict line (written in a single Write) never interleaves with
+	// another, whatever writer is installed.
+	leaseLogMu sync.Mutex
 
 	// mu guards the per-session tab-tracking state below. MCP handlers run
 	// concurrently (one goroutine per tool call) and share the map, so
