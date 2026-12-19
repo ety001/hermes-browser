@@ -31,6 +31,9 @@ package mcp
 //     is machine-parseable (bare or JSON-string values, fixed field order,
 //     explicit "" and 0, 256-rune cap), reaches the writer as ONE Write per
 //     line, and concurrent verdicts never interleave.
+//   - TestFrontendLeaseCloseTabZeroIsTheVisibleTab — `tab_id: 0` closes the
+//     ACTIVE tab in the Extension, so it is a foreground change and passes
+//     the hook for a non-holder, without a visibility round trip.
 //   - TestFrontendLeaseCallSites — the go/parser guard: exactly four
 //     checkFrontendLease calls in non-test code, in the four handlers, with
 //     handleNavigate's call after the locked branch and close_tab's call
@@ -1832,5 +1835,100 @@ func TestFrontendLeaseLogConcurrentVerdictsDoNotInterleave(t *testing.T) {
 	}
 	if len(sessions) != workers {
 		t.Errorf("%d distinct sessions logged, want %d", len(sessions), workers)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// close_tab with tab_id 0 (audit)
+// ---------------------------------------------------------------------------
+
+// TestFrontendLeaseCloseTabZeroIsTheVisibleTab: the Extension closes the
+// ACTIVE tab of the current window whenever it receives no tab id
+// (extension/background.js handleCloseTab), and getActiveTabID forwards an
+// explicit `tab_id: 0` verbatim — "close the current tab" is therefore a
+// foreground change under §2.3 and must pass the hook for a non-holder in
+// every mode. The verdict needs no round trip: tab 0 is visible by
+// definition. Before the audit the gate compared 0 against the active tab
+// id, judged it a background tab and let strict close the visible tab.
+func TestFrontendLeaseCloseTabZeroIsTheVisibleTab(t *testing.T) {
+	reqdWarn := fmt.Sprintf(leaseWarnFormat, "close_tab")
+	reqdErr := fmt.Sprintf(leaseRejectReqdTemplate, "close_tab")
+	notConnected := "Error: NO_EXTENSION_CONNECTED: Chrome Extension is not connected"
+	cases := []struct {
+		name        string
+		mode        string
+		identity    string // none | holder | other
+		connected   bool
+		wantText    string
+		wantWire    string
+		wantLogLine bool
+	}{
+		{"off/nobody", "off", "none", true, "Closed tab 0", "close_tab tab=0", false},
+		{"off/holder", "off", "holder", true, "Closed tab 0", "close_tab tab=0", false},
+		{"off/other holder", "off", "other", true, "Closed tab 0", "close_tab tab=0", false},
+		{"off/extension down", "off", "none", false, notConnected, "", false},
+		{"advisory/holder", "advisory", "holder", true, "Closed tab 0", "close_tab tab=0", false},
+		{"advisory/nobody", "advisory", "none", true, "Closed tab 0\n\n" + reqdWarn, "close_tab tab=0", true},
+		{"advisory/other holder", "advisory", "other", true, "Closed tab 0\n\n" + leaseWarnHeld, "close_tab tab=0", true},
+		{"advisory/extension down", "advisory", "none", false, notConnected + "\n\n" + reqdWarn, "", true},
+		{"strict/holder", "strict", "holder", true, "Closed tab 0", "close_tab tab=0", false},
+		{"strict/nobody", "strict", "none", true, reqdErr, "", true},
+		{"strict/other holder", "strict", "other", true, leaseRejectHeldFormat, "", true},
+		{"strict/extension down", "strict", "none", false, reqdErr, "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, logBuf := leaseEnforceServer(t, c.mode)
+			var ext *enforceExtension
+			if c.connected {
+				ext = startEnforceExtension(t)
+				ext.connect(t, s)
+			}
+			caller := leaseSessionCtx(s, "sess-B")
+			if c.identity != "none" {
+				holder := leaseSessionCtx(s, "sess-A")
+				leaseCall(t, s, holder, "input_lease_acquire",
+					map[string]any{"holder": "aws-sso", "purpose": "auth"})
+				if c.identity == "holder" {
+					caller = leaseSessionCtx(s, "sess-A")
+				}
+			}
+			if ext != nil {
+				ext.drain()
+			}
+			logBuf.Reset()
+			res, err := callRegisteredTool(s, caller, "close_tab", map[string]any{"tab_id": float64(0)})
+			if err != nil {
+				t.Fatalf("close_tab: %v", err)
+			}
+			expectText(t, "close_tab", textOf(res), c.wantText)
+			if ext != nil {
+				if got := wireSummary(ext.collect()); got != c.wantWire {
+					t.Errorf("wire = %q, want %q (no visibility round trip for tab 0, and no close_tab frame when rejected)", got, c.wantWire)
+				}
+			}
+			lines := parseLeaseLog(t, logBuf.String())
+			if !c.wantLogLine {
+				if len(lines) != 0 {
+					t.Errorf("%d [input_lease] lines, want 0: %v", len(lines), lines)
+				}
+				return
+			}
+			want := map[string]string{"mode": c.mode, "tool": "close_tab", "session": "sess-B", "expires_in_s": "120"}
+			switch {
+			case c.mode == "advisory":
+				want["verdict"] = "warn"
+			case c.identity == "none":
+				want["verdict"] = "reject_required"
+			default:
+				want["verdict"] = "reject"
+			}
+			if c.identity == "none" {
+				want["holder"], want["purpose"], want["expires_in_s"] = "", "", "0"
+			} else {
+				want["holder"], want["purpose"] = "aws-sso", "auth"
+			}
+			expectLogLine(t, "close_tab", lines, want)
+		})
 	}
 }

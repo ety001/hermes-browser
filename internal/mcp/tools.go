@@ -735,11 +735,13 @@ func (s *Server) handleCloseTab(ctx context.Context, req mcplib.CallToolRequest)
 	// Input-lease hook (P2-4, docs/PLAN-INPUT-LEASE.md §3.6): closing the
 	// VISIBLE tab is a foreground change; closing a background tab is a
 	// background channel op and never passes the hook. closeTabNeedsLeaseCheck
-	// decides with one extra list_tabs round trip — made only when the mode
-	// is not off (off adds no wire frame at all) and the caller does not
-	// already hold the lease (a holder passes without the extra round trip,
-	// keeping its close_tab wire byte-identical to off); visibility that
-	// cannot be determined counts as visible.
+	// decides — a tab_id of 0 is the visible tab by definition (the
+	// Extension closes the active tab); any other target costs one extra
+	// list_tabs round trip, made only when the mode is not off (off adds no
+	// wire frame at all) and the caller does not already hold the lease (a
+	// holder passes without the extra round trip, keeping its close_tab wire
+	// byte-identical to off); visibility that cannot be determined counts as
+	// visible.
 	var leaseWarn string
 	if s.closeTabNeedsLeaseCheck(ctx, tabID) {
 		warn, leaseErr := s.checkFrontendLease(ctx, "close_tab")

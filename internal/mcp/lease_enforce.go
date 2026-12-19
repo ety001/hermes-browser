@@ -270,14 +270,25 @@ func (s *Server) appendLeaseWarning(res *mcplib.CallToolResult, warn string) *mc
 // close_tab of the visible tab as a foreground change and of a background
 // tab as a background channel op.
 //
-// Visibility comes from the extension's list_tabs active item — one extra
-// round trip, paid only here and only when the answer can change the
-// verdict: off never queries (no extra wire frame), and a holder passes
-// without it, so a holder's close_tab wire stays byte-identical to off.
-// Visibility that cannot be determined (extension not connected, list_tabs
-// fails or reports an error, no active item) counts as visible: the close
-// itself would fail anyway, and whether the hook applies must not depend on
-// the extension being up.
+// tabID 0 IS the visible tab: the Extension closes the active tab of the
+// current window when it gets no tab id (extension/background.js
+// handleCloseTab), and the server forwards a tab_id of 0 verbatim
+// (getActiveTabID) — an explicit `tab_id: 0` ("close the current tab") or a
+// failed active-tab lookup both land here with 0. The verdict is therefore
+// known without asking, and no round trip is made.
+//
+// For any other target, visibility comes from the extension's list_tabs
+// active item — one extra round trip, paid only here and only when the
+// answer can change the verdict: off never queries (no extra wire frame),
+// and a holder passes without it, so a holder's close_tab wire stays
+// byte-identical to off. Visibility that cannot be determined (extension not
+// connected, list_tabs fails or reports an error, no active item — including
+// the hub giving up on a hung extension at its command timeout,
+// max(default_timeout, 60 s) + 10 s) counts as visible: the close itself
+// would fail anyway, and whether the hook applies must not depend on the
+// extension being up. The hook itself never waits on the lease; this round
+// trip is the only place a foreground call can block, and only in advisory /
+// strict, for a non-holder, with a non-zero target.
 func (s *Server) closeTabNeedsLeaseCheck(ctx context.Context, tabID int) bool {
 	if s.cfg.InputLease.Mode == leaseModeOff {
 		return false
@@ -290,6 +301,9 @@ func (s *Server) closeTabNeedsLeaseCheck(ctx context.Context, tabID int) bool {
 	// for a coordination gate.
 	if st := s.leases.Status(sessionID(ctx)); st.Held && st.OwnerIsCaller {
 		return false
+	}
+	if tabID == 0 {
+		return true // "the tab the user is looking at" — visible by definition
 	}
 	active, known := s.visibleTabID(ctx)
 	return !known || active == tabID
