@@ -87,7 +87,7 @@ ssh crossdesk 'systemctl status hermes-browser --no-pager | head -4; sha256sum /
 
 | holder | 驱动 | 接入方式 | 持有窗口 |
 |--------|------|---------|---------|
-| `aws-sso-auth` | AWS SSO 续期：`sso-watch.sh`（Hermes 的 30 分钟间隔任务）在 token 剩余不足 50 分钟时触发 `aws-sso-helper --browser-target crossdesk` → `sso-443-authorize.py`，经 crossdesk MCP（vm109）桌面级驱动 + 本服务 MCP 操作浏览器 | MCP 会话绑定：`input_lease_acquire`（`ttl_s=300`，被占时每次 `wait_s=30`、最多 6 次，用尽则放弃本次、退出 1）→ 主循环每 100 秒续租 → 结束时释放（含被 systemd 终止时，退出码 143） | 整个授权流程：只需确认时约 1 分钟，完整登录 4–7 分钟，最长 15 分钟（deadline 900 秒）。租约等待最长再加 180 秒 |
+| `aws-sso-auth` | AWS SSO 续期：`sso-watch.sh`（Hermes 的 30 分钟间隔任务）在 token 剩余不足 50 分钟时触发 `aws-sso-helper --browser-target crossdesk` → `sso-443-authorize.py`，经 crossdesk MCP（vm109）桌面级驱动 + 本服务 MCP 操作浏览器 | MCP 会话绑定：`input_lease_acquire`（`ttl_s=300`，被占时每次 `wait_s=30`、最多 6 次，用尽则放弃本次、退出 1）→ 主循环每 100 秒续租 → 结束时释放（含被 systemd 终止时，退出码 143） | 整个授权流程：只需确认时约 1 分钟，完整登录 4–7 分钟，最长 15 分钟（`authorize()` 状态机的 deadline 900 秒，从状态机启动算起；此前的关残留 tab、等 Chrome（上限 90 秒）与收尾也在持有期内）。租约等待最长再加 180 秒 |
 | `gemini-brainstorm` | Gemini 头脑风暴（skill `devops/gemini-brainstorm-443`） | 混合流程：MCP `input_lease_acquire` → CLI `lease adopt` → 每条 xdotool 用 `lease exec` 包 → 立即 `input_lease_release`（Hermes 的 MCP 工具清单未刷新时走 CLI `lease acquire` 回退，见 skill） | 每个写序列几秒到两分钟；点完发送立即释放，轮询与读回复期间不持有 |
 
 新增会动 44.3 前台的自动化，必须按 PLAN §5 的接入规范走租约，并在 PLAN §5.3 登记 holder 名与持有窗口。
@@ -95,7 +95,7 @@ ssh crossdesk 'systemctl status hermes-browser --no-pager | head -4; sha256sum /
 ### 能做什么 / 不能做什么（实测结论）
 
 - ✅ **只读操作可全程并行**：get_content / get_field_state / wait_for / list_tabs。Gemini tab 在后台时 DOM 照常可读（需先 lock 该 tab，见 DESIGN.md §3.1/§3.2）。
-- **写操作由租约串行化**：xdotool 真实点击/打字、菜单点击、文件对话框、screenshot、剪贴板都落在当前前台/焦点上——不持租约就做，会把按键打进别人的页面（2026-12-19 接入前实测到一次：头脑风暴的写序列刚开始，续期驱动的授权页就抢走了前台，只是时间上错开才没有相撞）。所以写操作只在持有租约时进行，而且不要在写序列之间长时间持有（发送后就释放）。
+- **写操作由租约串行化**：xdotool 真实点击/打字、菜单点击、文件对话框、剪贴板都作用在当前前台/焦点上——不持租约就做，会把按键打进别人的页面（2026-12-19 接入前实测到一次：头脑风暴的写序列刚开始，续期驱动的授权页就抢走了前台，只是时间上错开才没有相撞）。`screenshot` 不发输入，但只能拍到当时的前台。所以写操作只在持有租约时进行，而且不要在写序列之间长时间持有（发送后就释放）。
 - ⚠️ **lock 是互斥资源**：sso-443-authorize.py 对 hermes-browser 的页面探测依赖当时的锁或激活 tab（它传的 `tab_id` 并非对每个工具都生效，见 PLAN §5.1 末尾的改进建议），被另一方 lock 劫持会导致其续期 fail-closed（30 分钟后巡检自动重试，非致命但应避免）。lock 的持有期要极短（读完就 `unlock_tab`）。
 
 ### 动前台之前：先查租约
@@ -106,12 +106,12 @@ ssh crossdesk '/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-bro
 # held: false 表示当前无人持有前台租约。
 ```
 
-- 取得租约本身是原子的，所以正常情况下不需要"先查再取"：直接按各自 skill / 驱动的流程去取，被占会得到 `LEASE_HELD`（CLI 退出 75）。`lease status` 用来在被占之后判断要等多久：`holder=aws-sso-auth` 通常 1–7 分钟、最长 15 分钟；`holder=gemini-brainstorm` 通常 2 分钟内到期。每 30 秒再查一次；不要对别人的租约用 `release --force`（它也只对本机有 token 文件的租约有效）。
-- 驱动的租约段可以直接验证而不触发授权：`SSO443_LEASE_ONLY=1 python3 ~/.local/bin/sso-443-authorize.py`（真实取得一次租约约 5 秒；被占时最长等 180 秒后退出 1）。不要在头脑风暴的写序列期间运行它。
+- 取得租约本身是原子的，所以正常情况下不需要"先查再取"：直接按各自 skill / 驱动的流程去取，被占会得到 `LEASE_HELD`（CLI 退出 75）。`lease status` 用来在被占之后判断要等多久：`holder=aws-sso-auth` 通常 1–7 分钟、最长 15 分钟；`holder=gemini-brainstorm` 用默认租期 120 秒、每个写序列结束即释放，通常 2 分钟内到期。每 30 秒再查一次；不要对别人的租约用 `release --force`（它也只对本机有 token 文件的租约有效）。
+- 驱动的租约段可以直接验证而不触发授权：`SSO443_LEASE_ONLY=1 python3 ~/.local/bin/sso-443-authorize.py`（真实取得一次租约约 5 秒；被占时最长等 180 秒后退出 1）。它成功时 stdout 没有输出，结果看 tai-worker 的 `~/.hermes/logs/sso-443-authorize.log` 末尾：`[lease] acquire ok` / `renew ok` / `release ok` 三行才算验证通过；末尾只有 `[lease] WARN: …` 行（`HB 不可用…本次无租约` 或 `input lease unavailable…`）时退出码同样是 0，但那表示没连上 server 或对端是旧版本，等于没验证。不要在头脑风暴的写序列期间运行它。
 
-> **二进制没升级之前不要跑这条命令。** P1-11 部署前 44.3 上跑的还是不含 CLI 的旧版本（P0-7 部署的 `74f8851` 构建），它不认识 `lease`：`lease` 被当成位置参数，进程按同一份配置再去启动一个 server——端口已被在跑的 service 占用，stderr 报 `HTTP server error: … bind: address already in use`（WebSocket 同款），然后一直等信号，ssh 会话挂住（本机以该版本的源码构建实测）。Ctrl-C 断开即可，不影响在跑的 service；`… lease -c <配置> status` 的写法在旧版本上还会把 `lease` 当成 `-c` 的值——读不到配置、落到 stdio 模式，并可能在 `~/.hermes-browser/.token` 生成一个新 token。版本核对见 §2。
+> **二进制没升级之前不要跑这条命令。** P1-11 部署前（2026-12-19 07:12 之前，44.3 上现已换成含 CLI 的构建）跑的是不含 CLI 的旧版本（P0-7 部署的 `74f8851` 构建），它不认识 `lease`：`lease` 被当成位置参数，进程按同一份配置再去启动一个 server——端口已被在跑的 service 占用，stderr 报 `HTTP server error: … bind: address already in use`（WebSocket 同款），然后一直等信号，ssh 会话挂住（本机以该版本的源码构建实测）。Ctrl-C 断开即可，不影响在跑的 service；`… lease -c <配置> status` 的写法在旧版本上还会把 `lease` 当成 `-c` 的值——读不到配置、落到 stdio 模式，并可能在 `~/.hermes-browser/.token` 生成一个新 token。版本核对见 §2。
 
-**进程探测是兜底，只在租约不可用时用**（server 是旧版本、连不上，或要操作的二进制还没升级）：续期驱动跑在 tai-worker 上而不是 44.3 上，所以要查 tai-worker——`ssh tai-worker "pgrep -f '^python3 .*sso-443-authorize[.]py' | wc -l"` 为 0 才动手。不要在 crossdesk 上 pgrep（模式会匹配到调用方自己，也会被瞬时的命令包装进程误命中），也不要把 `.sso-watch.status` 里的 `sso=authorizing` 当作"仍在跑"的依据（驱动退出后它不更新）。tai-worker 的 `~/.hermes/logs/sso-443-authorize.log` 可以佐证：2026-12-19 起每个续期驱动都有 `[lease] acquire ok` / `renew ok` / `release ok` 记录。
+**进程探测是兜底，只在租约不可用时用**（server 是旧版本、连不上，或要操作的二进制还没升级）：续期驱动跑在 tai-worker 上而不是 44.3 上，所以要查 tai-worker——`ssh tai-worker "pgrep -f '^python3 .*sso-443-authorize[.]py' | wc -l"` 为 0 才动手。不要在 crossdesk 上 pgrep——驱动不在那里，能匹配到的只有调用方自己的命令行或瞬时的命令包装进程（误命中）；也不要把 `.sso-watch.status` 里的 `sso=authorizing` 当作"仍在跑"的依据（驱动退出后它不更新，要到下一次巡检才改写）。tai-worker 的 `~/.hermes/logs/sso-443-authorize.log` 可以佐证：2026-12-19 起驱动把租约段写进这个文件——取得时记 `[lease] acquire ok`，正常结束或被回收时记 `[lease] release ok`（P1.5-3b 于 2026-12-19 09:47 部署，此前的轮次被回收时不收尾、同样没有这一行）；`[lease] renew ok` 只在授权流程持续 100 秒以上时出现（只需确认的轮次约 50 秒，没有这一行）。有 `acquire ok` 而没有 `release ok`，说明驱动还在跑，或者被 SIGKILL / 崩溃、没走到收尾（租约靠 300 秒 TTL 回收）；只有 `acquire 被占` 行的是等满 180 秒后放弃（其后是 `FAIL: 前台租约被占用…`），没持有过租约。
 
 ### lease CLI 的使用（44.3）
 
