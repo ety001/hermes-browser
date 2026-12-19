@@ -248,7 +248,7 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 		params["timeout"] = timeout
 	}
 
-	locked := s.lockedTab()
+	locked := s.lockedTab(sessionID(ctx))
 	if locked != 0 {
 		params["wait_until"] = waitUntil
 		resp, err := s.sendCmd(ctx, "navigate", params, locked)
@@ -284,7 +284,7 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 	title, _ := data["title"].(string)
 	tabID, _ := data["tab_id"].(float64)
 	if tabID > 0 {
-		s.setLastTab(int(tabID)) // remember for subsequent ops
+		s.setLastTab(sessionID(ctx), int(tabID)) // remember for this session's subsequent ops
 		return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (new tab %d)\nTitle: %s", urlStr, int(tabID), title)), nil
 	}
 	return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s\nTitle: %s", urlStr, title)), nil
@@ -724,14 +724,15 @@ func (s *Server) handleCloseTab(ctx context.Context, req mcplib.CallToolRequest)
 	return mcplib.NewToolResultText(fmt.Sprintf("Closed tab %d", tabID)), nil
 }
 
-// handleLockTab pins all subsequent operations to one tab.
+// handleLockTab pins this session's subsequent operations to one tab.
 func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
+	sess := sessionID(ctx)
 
 	// Explicit tab_id from the agent
 	if tabID, ok := args["tab_id"].(float64); ok && tabID > 0 {
 		id := int(tabID)
-		s.setLockedTab(id)
+		s.setLockedTab(sess, id)
 		// Sync the extension's local lock state (best-effort).
 		_, _ = s.sendCmd(ctx, "lock_tab", map[string]any{"tab_id": float64(id)}, 0)
 		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", id)), nil
@@ -748,7 +749,7 @@ func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) 
 
 	data, _ := resp.Data.(map[string]any)
 	if id, ok := data["tab_id"].(float64); ok && id > 0 {
-		s.setLockedTab(int(id))
+		s.setLockedTab(sess, int(id))
 		title, _ := data["title"].(string)
 		urlStr, _ := data["url"].(string)
 		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d (%s — %s). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", int(id), title, urlStr)), nil
@@ -756,12 +757,12 @@ func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) 
 	return mcplib.NewToolResultText("Error: extension did not report a locked tab id"), nil
 }
 
-// handleUnlockTab releases the tab lock.
+// handleUnlockTab releases this session's tab lock.
 func (s *Server) handleUnlockTab(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	// Read-then-clear must be one critical section: a concurrent lock_tab
 	// between the two writes would otherwise be silently discarded.
 	var previous int
-	s.withTabState(func(locked, last int) (int, int) {
+	s.withTabState(sessionID(ctx), func(locked, last int) (int, int) {
 		previous = locked
 		return 0, last
 	})
@@ -775,10 +776,11 @@ func (s *Server) handleUnlockTab(ctx context.Context, req mcplib.CallToolRequest
 
 func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
+	sess := sessionID(ctx)
 
 	// Tab lock: refuse to spawn tabs — the whole point of the lock is to
 	// stop the agent from opening one tab after another.
-	if locked := s.lockedTab(); locked != 0 {
+	if locked := s.lockedTab(sess); locked != 0 {
 		return mcplib.NewToolResultText(fmt.Sprintf(
 			"Error [TAB_LOCKED]: Tab lock is active (tab %d). new_tab is disabled — use navigate to load a URL inside the locked tab, or call unlock_tab first.", locked)), nil
 	}
@@ -797,10 +799,10 @@ func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (
 		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
 	}
 
-	// Track the new tab so subsequent ops target it
+	// Track the new tab so this session's subsequent ops target it
 	if data, ok := resp.Data.(map[string]any); ok {
 		if tabID, ok := data["tab_id"].(float64); ok && tabID > 0 {
-			s.setLastTab(int(tabID))
+			s.setLastTab(sess, int(tabID))
 		}
 	}
 

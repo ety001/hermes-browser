@@ -29,28 +29,28 @@ Chrome Extension (Manifest V3)
 
 1. MCP 客户端 `tools/call` → mcp-go StreamableHTTPServer → 对应 handler goroutine（`internal/mcp/tools.go`）。
 2. handler 通过 `s.getActiveTabID(ctx, args)`（internal/mcp/server.go；优先级链在一个 `withTabState` 临界区内判定）解析目标 tab：
-   优先级 **`s.lockedTabID` > 显式 `tab_id` 参数 > `s.lastTabID` > 激活 tab**（末级通过 list_tabs 查询 active）。
+   优先级 **本会话的 tab lock > 显式 `tab_id` 参数 > 本会话的 lastTab > 激活 tab**（末级通过 list_tabs 查询 active；P2-2 起 lock 与 lastTab 均按 MCP 会话隔离，无会话身份的调用方共享 `""` 一项）。
 3. `s.sendCmd(ctx, method, params, tabID)`（internal/mcp/server.go）：server 发往扩展的每条命令都走这个唯一入口，它逐字转调、不包装、不改写（P2-1）；`ctx` 目前只占位，会话清锁（P2-3）与租约钩子（P2-4）后续挂在这里。`hub.SendCommand(method, params, tabID)`：生成 uuid、注册 response channel、经 WS 发出、阻塞等待（超时 = `default_timeout` ≥ 10s 时为 default_timeout+10s，否则为 60s+10s）。
 4. 扩展 `handleMessage`（background.js:292）异步分发 → resolveLockedTab 强制 lock 校验 → 执行 → 按 uuid 回送响应。
 5. Hub.HandleResponse 按 uuid 投递到等待的 channel。
 
-**注意**：`s.lastTabID` 只由"未加锁的 navigate / new_tab"经 `setLastTab` 设置（tools.go:287、803）；加锁期间的 navigate 在锁定 tab 内加载、不更新 lastTabID（tools.go:251-268）。因此一个长期运行、只做过加锁导航的 server 进程里 lastTabID 可能一直是 0——未加锁操作会落到激活 tab，这是预期行为而非 bug。
+**注意**：本会话的 lastTab 只由该会话"未加锁的 navigate / new_tab"经 `setLastTab` 设置（tools.go:287、805）；加锁期间的 navigate 在锁定 tab 内加载、不更新 lastTab（tools.go:251-268）。因此一个只做过加锁导航的会话里 lastTab 可能一直是 0——该会话的未加锁操作会落到激活 tab，这是预期行为而非 bug。
 
 ## 3. Tab 定向与锁定语义（核心业务逻辑）
 
-### 3.1 两处 lock 状态，浏览器级全局
+### 3.1 两处 lock 状态（Go 侧 P2-2 起按会话；扩展侧仍浏览器级全局）
 
 | 位置 | 字段 | 谁写 | 生效范围 |
 |------|------|------|---------|
-| Go `internal/mcp/server.go` | `s.lockedTabID`（经 mutex 访问器读写） | lock_tab / unlock_tab handler | 本进程所有 MCP 客户端的所有工具调用（getActiveTabID 第一步） |
-| JS `extension/background.js` | `lockedTabID` | lock_tab / unlock_tab 命令 + tab 关闭自动释放 | 所有经 WS 到达的命令（resolveLockedTab，background.js:304-318） |
+| Go `internal/mcp/server.go` | 本会话的 lock（`tabStates` map 内该会话项的 `locked`，经 mutex 访问器读写） | lock_tab / unlock_tab handler | 该会话的所有工具调用（getActiveTabID 第一步）；无会话身份的调用方共享 `""` 一项（P2-2） |
+| JS `extension/background.js` | `lockedTabID` | lock_tab / unlock_tab 命令 + tab 关闭自动释放 | 所有经 WS 到达的命令（resolveLockedTab，background.js:304-318）——浏览器级单值，P2-3 停止同步 |
 
 lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 
 - **所有**内容类/导航类命令被 pin 到锁定 tab，即使显式传了别的 tab_id（lock 覆盖，不拒绝）。
 - `new_tab` 在锁定期间被拒（`TAB_LOCKED`）；navigate 在锁定 tab 内加载。
 - 锁定的 tab 被关闭时自动释放锁（background.js:432-439）。
-- **不加锁时**：工具 schema 未暴露 `tab_id` 参数（除 tab 管理类），所有内容操作落到激活 tab 或 lastTabID（见 §2）。
+- **不加锁时**：工具 schema 未暴露 `tab_id` 参数（除 tab 管理类），所有内容操作落到激活 tab 或本会话的 lastTab（见 §2）。
 
 ### 3.2 后台（非激活）tab 能力矩阵（实测验证）
 
@@ -78,19 +78,19 @@ lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 ### 4.1 支持并发的部分
 
 - StreamableHTTPServer 天然接受多 MCP 客户端会话；每个 tool call 在独立 goroutine 执行。
-- tab 状态（`lockedTabID`/`lastTabID`）由 `mu sync.Mutex` 保护，handler 经访问器读写（见 §4.2）。
+- tab 状态（per-session `tabStates`，每项含该会话的 locked/last）由 `mu sync.Mutex` 保护，handler 经带会话参数的访问器读写（见 §4.2）。
 - Hub.SendCommand 并发安全：每请求独立 uuid + capacity-1 channel，无全局串行队列（internal/ws/hub.go:45-84）。
 - 扩展 handleMessage 对每条 WS 消息异步处理，按 id 回路。
 
-### 4.2 全局可变状态（当前无会话隔离；Go 侧 tab 状态已加 mutex）
+### 4.2 全局可变状态（Go 侧 tab 状态 P2-2 起按会话隔离；扩展侧 lock 仍浏览器级全局）
 
 | 状态 | 位置 | 并发风险 |
 |------|------|---------|
-| `s.lockedTabID` / `s.lastTabID` | internal/mcp/server.go（mutex 保护的 int 字段） | 已加 mutex：全部经访问器 `lockedTab` / `setLockedTab` / `lastTab` / `setLastTab` / `withTabState` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`，PR #3 / #5，2026-12-18）。与扩展往返交错的状态读写仍不原子（`lock_tab` / `new_tab`；既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
-| `lockedTabID` | extension background.js | 浏览器级单值：多客户端语义 = **后锁者赢**，且一方持锁会劫持另一方全部操作（实测：agent A 锁 Gemini 后，agent B 不带 tab_id 的 execute_js 会被 pin 到 Gemini tab） |
-| input lease 当前租约 | internal/lease `Manager`（自有 `mu` + 广播 channel + 可注入时钟，§4.3） | 单条当前租约，互斥由 Manager 自己的锁保证；快照与归属判定在同一临界区内完成（`StatusFor`）；返回给调用方的一律是副本。与 tab lock 互不读写对方状态（租约工具不触碰 `lockedTabID` / `lastTabID`） |
+| 本会话的 tab lock / lastTab | internal/mcp/server.go（`tabStates map[string]*tabState`，key 为 `sessionID(ctx)`，`""` 为无会话身份调用方的共享项；P2-2） | 已加 mutex：全部经访问器 `lockedTab(sess)` / `setLockedTab(sess, id)` / `lastTab(sess)` / `setLastTab(sess, id)` / `withTabState(sess, fn)` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`）与按会话隔离测试 `internal/mcp/tab_state_session_test.go`；调用点的会话接线由 `internal/mcp/tab_state_callsite_test.go` 守护（非测试代码里每个访问器都必须传所在 handler 自己 ctx 的会话）。`locked` 与 `last` 均为 0 的条目即删、纯读（`lockedTab` / `lastTab` / 不写的 `withTabState` / `getActiveTabID`）不建条目；map 的大小以"曾留下非零 lock 或 last 的会话数"为上界——会话结束不会通知 server，导航过或仍持锁的会话各留一条（约 100 字节，进程重启即清），只读或只用租约工具的会话不留。与扩展往返交错的状态读写仍不原子（`lock_tab` / `new_tab`；既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
+| `lockedTabID` | extension background.js | 浏览器级单值：多客户端语义 = **后锁者赢**，且一方持锁会劫持另一方全部操作（实测：agent A 锁 Gemini 后，agent B 不带 tab_id 的 execute_js 会被 pin 到 Gemini tab）。Go 侧已按会话隔离后，server 只把本会话的 lock 下发扩展（P2-3 将停止同步） |
+| input lease 当前租约 | internal/lease `Manager`（自有 `mu` + 广播 channel + 可注入时钟，§4.3） | 单条当前租约，互斥由 Manager 自己的锁保证；快照与归属判定在同一临界区内完成（`StatusFor`）；返回给调用方的一律是副本。与 tab lock 互不读写对方状态（租约工具不触碰 `tabStates`） |
 
-结论：**多客户端可以同时接入、只读操作可并行；但 lock 是互斥资源，必须短持有**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥已落地为 input lease（§4.3）——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。设计全案见 docs/PLAN-INPUT-LEASE.md。
+结论：**多客户端可以同时接入、只读操作可并行；Go 侧 lock P2-2 起按会话隔离（server 解析目标 tab 时不再受其他会话的锁影响），但命令到达扩展后仍受其浏览器级单值 lock 约束——P2-3 停止同步之前，一方持锁期间另一方的命令依旧会被扩展的 resolveLockedTab 改派到锁定的 tab**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥已落地为 input lease（§4.3）——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。设计全案见 docs/PLAN-INPUT-LEASE.md。
 
 ### 4.3 前台输入租约（input lease，P1 已落地）
 
@@ -121,7 +121,7 @@ FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同
 
 **`input_lease_status` 的归属判定**：由只读查询 `StatusFor(leaseID, callerSession)` 完成——返回的快照与 `OwnerIsCaller` 在**同一个临界区**内计算，"刚交接/刚过期仍判为本人""刚取得却判非本人"的窗口不存在；`Status(callerSession)` 等价于 `StatusFor("", callerSession)`。`StatusFor` 除每个入口都会做的惰性过期清理外不触碰租约，也永不泄露 token。
 
-**与 lock 正交**（不变量 I4）：四个租约工具不读写任何 tab 定向状态（`lockedTabID` / `lastTabID`），也不向扩展发命令；tab lock 不改变租约状态。
+**与 lock 正交**（不变量 I4）：四个租约工具不读写任何 tab 定向状态（`tabStates`，P2-2 前为 `lockedTabID` / `lastTabID`），也不向扩展发命令；tab lock 不改变租约状态。
 
 **拒绝集合**（前台变更类，PLAN-INPUT-LEASE.md §2.3 完全枚举）：`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`；server 之外的 OS 级输入（xdotool、crossdesk 桌面动作）在 server 视野外，只能靠驱动凭 `lease exec` / MCP 工具自觉遵守。**当前默认 `input_lease.mode: off`——off 等价于"无租约"（前台变更类工具不被任何检查拒绝），但四个工具与 CLI 完全可用。** `mode` 的三个取值 `off` / `advisory` / `strict` 已在配置层校验；advisory（警告 + 日志）与 strict（拒绝，`LEASE_REQUIRED` / `LEASE_HELD`）的强制钩子随 P2 落地。
 
@@ -157,7 +157,7 @@ FREE ──acquire（无人持有或已过期）──► HELD ──renew / 同
 | D5 | 移除 ensureTabActive | executeScript 对后台 tab 有效，操作不应抢用户焦点 | background.js:416-418 |
 | D6 | screenshot 不自动激活 tab | 同 D5；宁可报 TAB_NOT_VISIBLE 也不 steal focus | background.js:517-525 |
 | D7 | 未加锁 navigate 必开新 tab | 永不劫持用户当前页 | tools.go:237-270 |
-| D8 | lock_tab 双写（Go + Extension）且全局 | 单用户自用产品，简化实现；副作用见 §4.2，per-session 隔离列入 backlog | tools.go:728-757 |
+| D8 | lock_tab 双写（Go + Extension）且全局（Go 侧 P2-2 起改为 per-session，扩展侧仍全局） | 单用户自用产品，简化实现；副作用见 §4.2，per-session 隔离已落地（Go 侧），扩展同步由 P2-3 停止 | tools.go:729-757 |
 | D9 | 租约做在 server 内，而非独立锁文件 daemon | 唯一的 crossdesk 侧驱动（sso-443-authorize.py）本就经本服务 MCP 通信，server 内单一实现即可被它遵守；一套代码同时提供 MCP 工具与 CLI 两个面，无实现分歧 | internal/lease + internal/mcp/lease_tools.go + internal/cli |
 | D10 | 租约必须带 TTL 且有下限（10s） | 持有者崩溃 / 会话被杀是常态，无 TTL 的锁是单点死锁；TTL 钳制 `[10s, max_ttl_s]`、惰性过期（无 sweeper）、server 重启即释放，系统自愈 | internal/lease/lease.go（clampTTL / expireLocked） |
 | D11 | 租约系统不可用时降级继续而非拒绝 | 仅两种形态（旧二进制的 `-32602` tool not found、连接层不可达）视为"不可用"：CLI 打 WARN 照常执行命令，租约缺失不放大为驱动失效；鉴权失败等配置问题必须暴露（退出 1，不降级） | internal/cli/classify.go（`degradedWarn` / `classify`） |

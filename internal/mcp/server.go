@@ -29,21 +29,33 @@ type Server struct {
 	// for a frozen clock before the server is used (freezeLeaseClock).
 	now func() time.Time
 
-	// mu guards the tab-tracking state below. MCP handlers run
-	// concurrently (one goroutine per tool call) and share these fields,
-	// so every access goes through the mutex-guarded accessors in this
-	// file — never touch the fields directly.
-	mu          sync.Mutex
-	lastTabID   int // last tab created/opened by navigate or new_tab
-	lockedTabID int // when non-zero, ALL operations are confined to this tab
+	// mu guards the per-session tab-tracking state below. MCP handlers run
+	// concurrently (one goroutine per tool call) and share the map, so
+	// every access goes through the mutex-guarded accessors in this file —
+	// never touch the map or its entries directly.
+	//
+	// Since P2-2 (docs/PLAN-INPUT-LEASE.md §11.4) the state is keyed by
+	// sessionID(ctx): one session's lock and last tab are invisible to the
+	// others (backlog B4). Callers with no session identity share the ""
+	// entry, which keeps single-client and legacy behavior identical to the
+	// pre-P2-2 process-level fields.
+	mu        sync.Mutex
+	tabStates map[string]*tabState
+}
+
+// tabState is one MCP session's tab-tracking state.
+type tabState struct {
+	locked int // tab locked via lock_tab (0 = no lock active)
+	last   int // last tab opened by this session's navigate/new_tab (0 = none)
 }
 
 // NewServer creates a new MCP Server instance, registering all tools.
 func NewServer(cfg *config.Config, hub *ws.Hub) *Server {
 	s := &Server{
-		cfg: cfg,
-		hub: hub,
-		now: time.Now,
+		cfg:       cfg,
+		hub:       hub,
+		now:       time.Now,
+		tabStates: make(map[string]*tabState),
 	}
 	// The configured seconds become durations; NewManager normalizes
 	// non-positive values to its package defaults, matching the config
@@ -114,55 +126,95 @@ func (s *Server) IsExtensionConnected() bool {
 
 // Tab-state accessors.
 //
-// lastTabID / lockedTabID are shared mutable state used by concurrent MCP
-// handlers (every tool call runs in its own goroutine), so all reads and
-// writes go through these mutex-guarded helpers. Compound
-// "check one value, then assign another" decisions use withTabState so the
-// check and the assignment happen inside one critical section and cannot
-// interleave with another handler's.
+// Tab state is per MCP session (P2-2, docs/PLAN-INPUT-LEASE.md §11.4): every
+// accessor takes the session ID string — sessionID(ctx) of the calling
+// handler — and touches only that session's entry. All reads and writes go
+// through these mutex-guarded helpers; nothing outside them touches
+// s.tabStates. Compound "check one value, then assign another" decisions use
+// withTabState so the check and the assignment happen inside one critical
+// section and cannot interleave with another handler's.
+//
+// Boundedness: a session never signals its end to the server, so an entry
+// whose locked and last are both 0 is deleted by the write that produced
+// that state (e.g. unlock_tab in a session with no remembered last tab).
+// Reads never create entries: sessions that only call read-only tools, only
+// the lease tools, or only unlock leave nothing behind in the map.
 
-// lockedTab returns the currently locked tab ID (0 = no lock active).
-func (s *Server) lockedTab() int {
+// lockedTab returns sess's locked tab ID (0 = no lock active for it).
+func (s *Server) lockedTab(sess string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lockedTabID
+	if st, ok := s.tabStates[sess]; ok {
+		return st.locked
+	}
+	return 0
 }
 
-// setLockedTab pins all operations to tab id (0 releases the lock).
-func (s *Server) setLockedTab(id int) {
+// setLockedTab pins all of sess's operations to tab id (0 releases its lock).
+func (s *Server) setLockedTab(sess string, id int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lockedTabID = id
+	var last int
+	if st, ok := s.tabStates[sess]; ok {
+		last = st.last
+	}
+	s.storeTabState(sess, id, last)
 }
 
-// lastTab returns the tab created by the most recent navigate/new_tab
-// (0 = none remembered).
-func (s *Server) lastTab() int {
+// lastTab returns the tab sess opened most recently by navigate/new_tab
+// (0 = none remembered for it).
+func (s *Server) lastTab(sess string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lastTabID
+	if st, ok := s.tabStates[sess]; ok {
+		return st.last
+	}
+	return 0
 }
 
-// setLastTab records the tab created by the most recent navigate/new_tab.
-func (s *Server) setLastTab(id int) {
+// setLastTab records the tab sess opened most recently by navigate/new_tab.
+func (s *Server) setLastTab(sess string, id int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lastTabID = id
+	var locked int
+	if st, ok := s.tabStates[sess]; ok {
+		locked = st.locked
+	}
+	s.storeTabState(sess, locked, id)
 }
 
-// withTabState runs fn while holding the tab-state mutex: fn receives the
+// withTabState runs fn while holding the tab-state mutex: fn receives sess's
 // current (locked, last) pair and returns the new pair, which is stored
 // before the mutex is released. Use it for compound read-decide-write logic
-// (e.g. unlock_tab's "remember previous, then clear") so the check and the
-// assignment cannot interleave with another handler's. Keep fn free of
-// blocking work (no extension round trips) — hold the mutex only for
-// in-memory state transitions. fn must not call the accessors above or
-// withTabState itself: s.mu is not re-entrant, so doing so deadlocks.
-func (s *Server) withTabState(fn func(locked, last int) (int, int)) {
+// (e.g. unlock_tab's "remember previous, then clear", or getActiveTabID's
+// priority chain) so the check and the assignment cannot interleave with
+// another handler's. Keep fn free of blocking work (no extension round
+// trips) — hold the mutex only for in-memory state transitions. fn must not
+// call the accessors above or withTabState itself: s.mu is not re-entrant,
+// so doing so deadlocks.
+func (s *Server) withTabState(sess string, fn func(locked, last int) (int, int)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	newLocked, newLast := fn(s.lockedTabID, s.lastTabID)
-	s.lockedTabID, s.lastTabID = newLocked, newLast
+	st, ok := s.tabStates[sess]
+	if !ok {
+		locked, last := fn(0, 0)
+		s.storeTabState(sess, locked, last)
+		return
+	}
+	newLocked, newLast := fn(st.locked, st.last)
+	s.storeTabState(sess, newLocked, newLast)
+}
+
+// storeTabState writes (locked, last) for sess under an already-held mutex.
+// An all-zero pair is deleted instead of stored — the map's boundedness rule
+// — and an all-zero write for an unknown session creates nothing, so pure
+// readers never materialize an entry.
+func (s *Server) storeTabState(sess string, locked, last int) {
+	if locked == 0 && last == 0 {
+		delete(s.tabStates, sess)
+		return
+	}
+	s.tabStates[sess] = &tabState{locked: locked, last: last}
 }
 
 // sendCmd is the single funnel through which this Server sends a command to
@@ -178,13 +230,15 @@ func (s *Server) sendCmd(ctx context.Context, method string, params any, tabID i
 	return s.hub.SendCommand(method, params, tabID)
 }
 
-// getActiveTabID resolves the target tab ID from request arguments.
-// Priority: tab lock > explicit tab_id arg > lastTabID (from navigate/new_tab) > active tab.
+// getActiveTabID resolves the target tab ID from request arguments, for the
+// session that issued the call (sessionID(ctx); session-less callers share
+// the "" entry). Priority: that session's tab lock > explicit tab_id arg >
+// that session's lastTab (from its own navigate/new_tab) > active tab.
 func (s *Server) getActiveTabID(ctx context.Context, args map[string]any) (int, error) {
 	// Decide between lock / explicit arg / last tab inside one withTabState
-	// critical section: the priority chain reads two shared fields and must
-	// not observe a torn lock/last pair. The blocking extension fallback
-	// below runs without holding s.mu.
+	// critical section: the priority chain reads the session's two fields
+	// and must not observe a torn lock/last pair. The blocking extension
+	// fallback below runs without holding s.mu.
 	//
 	// found records that one of the three local rules produced an answer.
 	// It is tracked separately from the value because an explicit tab_id of
@@ -192,9 +246,12 @@ func (s *Server) getActiveTabID(ctx context.Context, args map[string]any) (int, 
 	// what tab 0 means (close_tab → active tab, execute_js → NO_TAB). It
 	// must not be replaced by lastTab or by the active-tab query, which
 	// would silently retarget the call.
+	//
+	// The fn never writes, so a session with no entry (read-only or lease
+	// tool traffic) does not materialize one.
 	var tabID int
 	var found bool
-	s.withTabState(func(locked, last int) (int, int) {
+	s.withTabState(sessionID(ctx), func(locked, last int) (int, int) {
 		// Tab lock wins over everything: all operations stay confined.
 		if locked != 0 {
 			tabID, found = locked, true
