@@ -263,7 +263,7 @@ func (s *Server) sendCmd(ctx context.Context, method string, params any, tabID i
 	if err == nil && resp != nil && tabID > 0 &&
 		method != ws.MethodLockTab && method != ws.MethodUnlockTab &&
 		tabGoneOnTheWire(resp) {
-		s.clearLockedTabIfEqualTo(sessionID(ctx), tabID)
+		s.clearLockedTabIfEqualTo(ctx, tabID)
 	}
 	return resp, err
 }
@@ -315,12 +315,15 @@ func tabGoneOnTheWire(resp *ws.Response) bool {
 	return false
 }
 
-// clearLockedTabIfEqualTo releases sess's tab lock when — and only when — it
-// still points at tabID, leaving last and every other session untouched. The
-// compare-and-clear runs inside one withTabState critical section so it can
-// never clobber a lock_tab that a concurrent call of the same session just
-// moved to a different tab.
-func (s *Server) clearLockedTabIfEqualTo(sess string, tabID int) {
+// clearLockedTabIfEqualTo releases the calling session's tab lock when — and
+// only when — it still points at tabID, leaving last and every other session
+// untouched. The session is read from ctx (sessionID), so the release lands
+// in exactly the session whose command found its tab gone — never the shared
+// "" entry or another session's. The compare-and-clear runs inside one
+// withTabState critical section so it can never clobber a lock_tab that a
+// concurrent call of the same session just moved to a different tab.
+func (s *Server) clearLockedTabIfEqualTo(ctx context.Context, tabID int) {
+	sess := sessionID(ctx)
 	s.withTabState(sess, func(locked, last int) (int, int) {
 		if locked == tabID {
 			return 0, last
