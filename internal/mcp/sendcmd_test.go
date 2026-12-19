@@ -4,11 +4,13 @@ package mcp
 // every Extension command. These tests pin its contract as a pure
 // pass-through — sendCmd must hand method / params / tabID to hub.SendCommand
 // exactly as the caller gave them, return the hub's response and error
-// untouched — and guard that no non-test code calls hub.SendCommand directly
-// anymore, so future phases (P2-3 lock clearing, P2-4 lease hook) find every
-// send behind the funnel.
+// untouched, and put the caller's own values on the wire byte for byte — and
+// guard that no non-test code references hub.SendCommand directly anymore, so
+// future phases (P2-3 lock clearing, P2-4 lease hook) find every send behind
+// the funnel.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,16 +35,18 @@ import (
 
 // echoExtension stands in for the Chrome Extension: a WebSocket server that
 // records every request it receives and answers each one with a success
-// Response whose Data echoes method / tab_id / params back.
+// Response whose Data echoes method / tab_id / params back. frames holds the
+// decoded requests, raw the undecoded frame bytes in the same order.
 type echoExtension struct {
 	srv    *httptest.Server
 	frames chan ws.Request
+	raw    chan []byte
 }
 
 func startEchoExtension(t *testing.T) *echoExtension {
 	t.Helper()
 	readCtx, cancelRead := context.WithCancel(context.Background())
-	ee := &echoExtension{frames: make(chan ws.Request, 16)}
+	ee := &echoExtension{frames: make(chan ws.Request, 16), raw: make(chan []byte, 16)}
 	ee.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := wslib.Accept(w, r, &wslib.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
@@ -53,6 +57,10 @@ func startEchoExtension(t *testing.T) *echoExtension {
 			_, data, err := conn.Read(readCtx)
 			if err != nil {
 				return
+			}
+			select {
+			case ee.raw <- append([]byte(nil), data...):
+			default:
 			}
 			var req ws.Request
 			if err := json.Unmarshal(data, &req); err != nil {
@@ -200,10 +208,119 @@ func TestSendCmdReturnsHubErrorUnchanged(t *testing.T) {
 	}
 }
 
+// jsonRoundTrip is the natural way a "copy params before sending" change
+// would be written: marshal, then decode back into generic any values.
+func jsonRoundTrip(v any) any {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return v
+	}
+	return out
+}
+
+// nilAsEmptyMap is the other natural rewrite: a nil params value handed on
+// as an empty object.
+func nilAsEmptyMap(v any) any {
+	if v == nil {
+		return map[string]any{}
+	}
+	return v
+}
+
+// TestSendCmdWireBytesVerbatim pins the pass-through one level closer to
+// the wire than TestSendCmdForwardsToHubVerbatim: the frame the Extension
+// receives is exactly encoding/json applied to the caller's own arguments —
+// sendCmd does not copy, normalise or rewrite them on the way. The values
+// are chosen so that such a rewrite changes the encoding: nil params are
+// omitted (omitempty) where an empty map is not, and an int64 above 2^53
+// loses its last digit through a float64 round trip. The expectation is
+// json.Marshal of the original values rather than a string literal, so the
+// test does not depend on the encoder's formatting details.
+func TestSendCmdWireBytesVerbatim(t *testing.T) {
+	cases := []struct {
+		name     string
+		method   string
+		params   any
+		tabID    int
+		rewrites map[string]func(any) any // each one must change the frame
+	}{
+		{
+			name: "nil params are omitted (list_tabs / close_tab)", method: "list_tabs", tabID: 0,
+			rewrites: map[string]func(any) any{"nil as empty map": nilAsEmptyMap},
+		},
+		{
+			name: "empty map is sent as an empty object (switch_tab)", method: "switch_tab",
+			params: map[string]any{}, tabID: 1975625249,
+		},
+		{
+			name: "int64 above 2^53 keeps its exact digits", method: "unit_test_method",
+			params: map[string]any{"big": int64(1<<53 + 1)}, tabID: 7,
+			rewrites: map[string]func(any) any{"JSON round trip": jsonRoundTrip},
+		},
+		{
+			name: "nested values pass untouched", method: "unit_test_method",
+			params: map[string]any{"n": nil, "arr": []any{nil, float64(1), "a<b>&"}, "inner": map[string]any{"k": "v"}},
+			tabID:  421337,
+		},
+	}
+	e := startEchoExtension(t)
+	s := newTestServer()
+	e.connect(t, s)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := s.sendCmd(context.Background(), tc.method, tc.params, tc.tabID)
+			if err != nil {
+				t.Fatalf("sendCmd returned an error: %v", err)
+			}
+			var raw []byte
+			select {
+			case raw = <-e.raw:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the echo extension never received the frame")
+			}
+			var onWire ws.Request
+			if err := json.Unmarshal(raw, &onWire); err != nil {
+				t.Fatalf("decoding the frame the extension received: %v (frame: %s)", err, raw)
+			}
+			if resp.ID != onWire.ID {
+				t.Errorf("response ID %q does not match the request ID %q on the wire", resp.ID, onWire.ID)
+			}
+
+			frame := func(params any) []byte {
+				b, err := json.Marshal(ws.Request{ID: onWire.ID, Method: tc.method, Params: params, TabID: tc.tabID})
+				if err != nil {
+					t.Fatalf("encoding the expected frame: %v", err)
+				}
+				return b
+			}
+			want := frame(tc.params)
+			if !bytes.Equal(raw, want) {
+				t.Errorf("frame on the wire:\n  %s\nwant json.Marshal of the caller's own values:\n  %s", raw, want)
+			}
+			// Guard on the guard: every rewrite this case claims to
+			// detect must really produce a different frame, otherwise
+			// the case could not tell rewritten params from verbatim
+			// ones and would be pinning nothing.
+			for name, rewrite := range tc.rewrites {
+				if rewritten := frame(rewrite(tc.params)); bytes.Equal(rewritten, want) {
+					t.Errorf("test defect: rewriting params (%s) yields the same frame, so this case detects nothing", name)
+				}
+			}
+		})
+	}
+}
+
 // TestNoDirectSendCommandOutsideSendCmd is the straggler guard: in non-test
-// code the ONLY call to .SendCommand( must be the forward inside sendCmd
-// itself. A future direct call anywhere in the repo makes this test fail, so
-// every command keeps flowing through the funnel P2-3 / P2-4 will hook.
+// code the ONLY reference to the hub's SendCommand method must be the
+// forward inside sendCmd itself — as a call, a method value or a method
+// expression, since all three reach the Extension without the funnel. A
+// future direct call anywhere in the repo makes this test fail, so every
+// command keeps flowing through the funnel P2-3 / P2-4 will hook.
 func TestNoDirectSendCommandOutsideSendCmd(t *testing.T) {
 	// Repo root: this file lives at <root>/internal/mcp/sendcmd_test.go.
 	_, file, _, ok := runtime.Caller(0)
@@ -240,9 +357,13 @@ func TestNoDirectSendCommandOutsideSendCmd(t *testing.T) {
 				if x.Recv != nil && x.Name.Name == "sendCmd" {
 					sendCmdStart, sendCmdEnd = x.Pos(), x.End()
 				}
-			case *ast.CallExpr:
-				sel, ok := x.Fun.(*ast.SelectorExpr)
-				if !ok || sel.Sel.Name != "SendCommand" {
+			case *ast.SelectorExpr:
+				// Match the selector, not the call: s.hub.SendCommand(...)
+				// as a call, `send := s.hub.SendCommand` as a method
+				// value and (*ws.Hub).SendCommand as a method expression
+				// all bypass the funnel, and only the first has a
+				// CallExpr of its own.
+				if x.Sel.Name != "SendCommand" {
 					return true
 				}
 				if sendCmdEnd != token.NoPos && x.Pos() >= sendCmdStart && x.End() <= sendCmdEnd {
