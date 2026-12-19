@@ -55,13 +55,15 @@ ssh crossdesk 'systemctl status hermes-browser --no-pager | head -4; sha256sum /
 
 服务重启后扩展指数退避重连（1s/2s/4s…上限 30s），期间命令报 NO_EXTENSION_CONNECTED，5-10s 自动恢复；`ss -tnp | grep 19876` 看到 ESTAB 即恢复。
 
-### 3.7 租约错误：LEASE_HELD / LEASE_NOT_OWNER（P1 落地，`mode=off` 下工具可用、无强制）
+### 3.7 租约错误：LEASE_HELD / LEASE_NOT_OWNER / LEASE_REQUIRED（P1 落地；`LEASE_REQUIRED` 与日志行随 P2-4 落地，44.3 当前 `mode=off` 无强制）
 
-两个错误都是 `input_lease_*` 工具返回的文本（server 内状态，见 DESIGN.md §4.3），不进 WS 协议层：
+`LEASE_HELD` / `LEASE_NOT_OWNER` 是 `input_lease_*` 工具返回的文本，`LEASE_REQUIRED` 是强制模式下前台变更工具的返回文本（都是 server 内状态，见 DESIGN.md §4.3），不进 WS 协议层：
 
 - `Error [LEASE_HELD]: holder=<h> purpose=<p> expires_in_s=<n>`：租约被他人持有，`input_lease_acquire` 没拿到——`wait_s` 缺省或为 0 时立即返回；给了 `wait_s`（CLI 的 `--wait`）则等满这段时间仍被占才返回。`expires_in_s` 是持有者的剩余寿命（向上取整）——默认租期 120s、上限 600s，到期即失效，无需持有者配合。处理：需要前台就等（客户端循环重试，单次 `wait_s` ≤ 30，服务端把单次阻塞钳制在 `max_wait_s`），或与持有者协调；`input_lease_status` / `lease status` 随时可查持有者与剩余时间。读路径与后台通道工具不受租约影响，可继续用。
 - `Error [LEASE_NOT_OWNER]: <原因>`：`input_lease_renew` / `input_lease_release` 的调用方不是当前持有者。原因两种：`lease is held by <holder>`（被他人接管）与 `no lease is currently held`（已过期、已释放，或 server 重启过——租约是纯内存状态）。处理：重新 acquire；持有者应在自己的写序列结束后显式 release，忘记 release 由 TTL 兜底。
-- 人工强制释放：`lease release --force`——先 `status` 取得当前 holder，再读**本机**该 holder 的 token 文件（`~/.hermes-browser/lease/<holder>.token`）去释放。限制：依赖 CLI 与 server（及 holder）同用户；会话绑定租约（经 MCP 取得、没 adopt 过）在本机没有 token 文件，无法强制释放，CLI 输出 `lease: 该租约无本地 token，无法强制释放，将在 <n> 秒后过期` 并以 1 退出——只能等 TTL 到期（当前 holder 的名字不合 `[A-Za-z0-9_-]+`、不可能有 token 文件时同理）。server 只在 `mode=advisory` / `strict` 且调用方非租约持有者调用前台变更工具时输出 `[input_lease]` 前缀的一行日志（格式见 PLAN-INPUT-LEASE.md §11.4 P2-4 执行记录；`mode=off` 与持有者调用无日志）——44.3 当前 `mode=off`，排障仍只能靠工具返回值。
+- 人工强制释放：`lease release --force`——先 `status` 取得当前 holder，再读**本机**该 holder 的 token 文件（`~/.hermes-browser/lease/<holder>.token`）去释放。限制：依赖 CLI 与 server（及 holder）同用户；会话绑定租约（经 MCP 取得、没 adopt 过）在本机没有 token 文件，无法强制释放，CLI 输出 `lease: 该租约无本地 token，无法强制释放，将在 <n> 秒后过期` 并以 1 退出——只能等 TTL 到期（当前 holder 的名字不合 `[A-Za-z0-9_-]+`、不可能有 token 文件时同理）。
+- `Error [LEASE_REQUIRED]: acquire the input lease before <tool>`：只在 `input_lease.mode: strict` 下出现（advisory 下是同文的 `Warning [LEASE_REQUIRED]`，跟在工具文本之后、工具照常执行）——调用方没有持有租约（从未取得、已过期或已释放）却调用了前台变更工具（`switch_tab`、`new_tab`、未加锁的 `navigate`、目标为可见 tab 的 `close_tab`，`tab_id: 0` 即当前可见 tab）。strict 下不执行。处理：先 `input_lease_acquire`（被占见第一条），再重试。44.3 当前 `mode=off`，不会出现。
+- `[input_lease]` 日志行：server 只在 `mode=advisory` / `strict` 且调用方非租约持有者调用前台变更工具时输出，每次判定一行写到 stderr（`mode=off` 与持有者调用无日志）。一条判定始终是一个物理行，值要么是裸 token、要么是 JSON 字符串；字段含义与解析规则见 PLAN-INPUT-LEASE.md §11.4 P2-4 执行记录。44.3 当前 `mode=off`，排障仍只能靠工具返回值。
 
 ### 3.8 lease CLI 的退出码与降级行
 
