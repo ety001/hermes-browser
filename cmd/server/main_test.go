@@ -171,10 +171,16 @@ func TestSessionOriginLogWiredInsideAuth(t *testing.T) {
 
 	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"main-wiring-probe","version":"9"}}}`
 
-	// 1. No credentials: 401, zero lines.
+	// 1. No credentials: 401, zero lines — even when the request carries a
+	// session header. The request-header variant is the discriminator for
+	// the mounting ORDER: an unauthenticated initialize never reaches the
+	// middleware (inside auth), so it cannot log even via the request-header
+	// fallback; mounted outside the auth middleware it would (a 401 response
+	// names no session, the request header does, and a line appears).
 	noAuth := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(initBody))
 	noAuth.Header.Set("Content-Type", "application/json")
 	noAuth.Header.Set("Accept", "application/json, text/event-stream")
+	noAuth.Header.Set("Mcp-Session-Id", "mcp-session-unauthenticated-probe")
 	recNoAuth := httptest.NewRecorder()
 	httpSrv.Handler.ServeHTTP(recNoAuth, noAuth)
 	if recNoAuth.Code != http.StatusUnauthorized {
