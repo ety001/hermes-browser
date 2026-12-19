@@ -95,7 +95,9 @@ func TestInputLeaseToolDescriptions(t *testing.T) {
 		"switch_tab", "new_tab", "navigate", "close_tab", // §2.3 foreground-changing tools
 		"OS-level input", "xdotool", // outside the server
 		"Read-only and background tools", "never need it", // read path unaffected
-		"cooperative",                                  // no enforcement yet
+		"input_lease.mode", "off", "advisory", "strict", // enforcement is conditional on the mode (P2-4)
+		"Warning [LEASE_HELD]", "Warning [LEASE_REQUIRED]", // what advisory appends
+		"Error [LEASE_HELD]", "Error [LEASE_REQUIRED]", // what strict returns
 		"MUST release", "input_lease_release", "ttl_s", // release duty, TTL fallback
 		"max_wait_s", "30s by default", "loop the call yourself", // wait cap
 		"LEASE_HELD", // what a blocked caller gets
@@ -106,13 +108,27 @@ func TestInputLeaseToolDescriptions(t *testing.T) {
 		}
 	}
 
-	// No tool may claim the lease is enforced on other callers.
+	// No tool may claim the lease is enforced unconditionally. Since P2-4 the
+	// foreground tools are gated only when input_lease.mode is advisory or
+	// strict, so every mention of enforcement has to be tied to that mode —
+	// and nobody may drift back to the pre-P2-4 claim that nothing is refused.
 	for _, name := range inputLeaseToolNames {
 		desc := tools[name].Tool.Description
-		for _, banned := range []string{"strict", "advisory", "guarantee", "enforced", "refuses non-holders unconditionally"} {
+		for _, banned := range []string{"guarantee", "refuses non-holders unconditionally", "always refuse", "always reject", "does not (yet) refuse", "until P2"} {
 			if strings.Contains(strings.ToLower(desc), banned) {
-				t.Errorf("%s description mentions %q, which overstates what this build does:\n%s", name, banned, desc)
+				t.Errorf("%s description mentions %q, which overstates or understates what this build does:\n%s", name, banned, desc)
 			}
+		}
+	}
+
+	// The four foreground-changing tools (§2.3) must tell the agent that the
+	// lease check is conditional on input_lease.mode.
+	for _, name := range []string{"switch_tab", "new_tab", "navigate", "close_tab"} {
+		if _, ok := tools[name]; !ok {
+			t.Fatalf("tool %q is not registered", name)
+		}
+		if desc := tools[name].Tool.Description; !strings.Contains(desc, "input_lease.mode") {
+			t.Errorf("%s description does not mention input_lease.mode:\n%s", name, desc)
 		}
 	}
 
