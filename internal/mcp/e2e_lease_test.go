@@ -985,68 +985,56 @@ func tokenFileExists(t *testing.T, path string) bool {
 // Server stderr capture (the [input_lease] verdict lines)
 // ---------------------------------------------------------------------------
 
-// syncBuffer is a goroutine-safe bytes.Buffer: the pipe reader writes while
-// the test reads.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// stderrCapture redirects os.Stderr (the hook's default writer) into a pipe
-// for the duration of a test. Verdict lines are written synchronously inside
-// the HTTP handler before its response is sent, so once a tool call has
-// returned, its line is already in the buffer. stop restores os.Stderr.
+// stderrCapture redirects os.Stderr (the hook's default writer) into a
+// regular file for the duration of a test. The hook writes to whatever
+// os.Stderr is at the moment of the verdict, and a write to a regular file
+// is synchronous: by the time the HTTP handler has answered, the line is on
+// the file, and the test reads the file back. Nothing sits between the
+// write and the assertion — which is what makes "exactly N lines since the
+// call returned" a deterministic statement.
+//
+// (The first cut used a pipe with a goroutine copying it into a buffer. That
+// looks equivalent and is not: the copy is asynchronous, so under load it
+// can trail the HTTP response and an assertion sees one line too few — seen
+// once in 216 loaded runs of the suite, as a strict rejection that
+// "logged 0 lines".)
 type stderrCapture struct {
-	buf    *syncBuffer
-	prev   *os.File
-	w      *os.File
-	r      *os.File
-	done   chan struct{}
-	closed bool
+	prev *os.File
+	f    *os.File
+	path string
 }
 
 func captureServerStderr(t *testing.T) *stderrCapture {
 	t.Helper()
-	r, w, err := os.Pipe()
+	f, err := os.CreateTemp(t.TempDir(), "server-stderr-*.log")
 	if err != nil {
-		t.Fatalf("pipe: %v", err)
+		t.Fatalf("capture file: %v", err)
 	}
-	c := &stderrCapture{buf: &syncBuffer{}, prev: os.Stderr, w: w, r: r, done: make(chan struct{})}
-	os.Stderr = w
-	go func() {
-		defer close(c.done)
-		_, _ = io.Copy(c.buf, r)
-	}()
-	t.Cleanup(func() { c.stop() })
+	c := &stderrCapture{prev: os.Stderr, f: f, path: f.Name()}
+	os.Stderr = f
+	t.Cleanup(c.stop)
 	return c
 }
 
-// stop restores the real stderr and waits for the reader to drain. Idempotent
-// (the cleanup and explicit stops share it).
+// stop restores the real stderr. Idempotent (the cleanup and explicit stops
+// share it). The capture stays readable afterwards.
 func (c *stderrCapture) stop() {
-	if c.closed {
+	if c.f == nil {
 		return
 	}
-	c.closed = true
 	os.Stderr = c.prev
-	_ = c.w.Close()
-	<-c.done
-	_ = c.r.Close()
+	_ = c.f.Close()
+	c.f = nil
 }
 
-func (c *stderrCapture) String() string { return c.buf.String() }
+// String is everything written to the captured stderr so far.
+func (c *stderrCapture) String() string {
+	b, err := os.ReadFile(c.path)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
 
 // ---------------------------------------------------------------------------
 // [input_lease] line parsing — an INDEPENDENT implementation of the grammar
