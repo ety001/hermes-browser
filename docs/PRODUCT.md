@@ -27,7 +27,7 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 - 不做多浏览器 profile / 多实例管理（一个 server 绑定一个 Chrome 的一个 Extension）。
 - 不做人机验证绕过。
-- 不做同一 tab 上并发写的互斥（两个会话锁定同一个 tab 的写交错不做仲裁，见 DESIGN.md §4.2 与 PLAN-INPUT-LEASE.md OQ2）。
+- 不做同一 tab 上并发写的互斥（两个会话锁定同一个 tab 的写交错不做仲裁，见 DESIGN.md §4.2 的按会话 lock 与 PLAN-INPUT-LEASE.md §9 的 OQ2）。
 - 不做后台 tab 截图（captureVisibleTab 平台限制，见 DESIGN.md §3.2）。
 
 ## 2. 工具清单（23 个，与 internal/mcp/server.go 的 registerTools() 注册一致）
@@ -41,7 +41,7 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 | `list_tabs` | — | `[{id,url,title,active}]` | lock 免疫 |
 | `switch_tab` | `tab_id`（必填，number 或含科学计数法的字符串） | `{switched,url,title}` | 使目标 tab 成为窗口可见 tab |
 | `new_tab` | `url?` | `{tab_id,url,title}` | 本会话有 lock 时报 `TAB_LOCKED`（server 侧拒绝） |
-| `close_tab` | `tab_id?` | `{closed}` | 省略 / `tab_id: 0` = 关当前激活 tab（本会话有 lock 时为锁定的 tab，见 DESIGN.md §2 优先级链） |
+| `close_tab` | `tab_id?` | `{closed}` | 目标按 DESIGN.md §2 优先级链解析：本会话有 lock 时关锁定的 tab（显式 `tab_id` 也不会改变它）；否则显式 `tab_id` 优先（`tab_id: 0` 原样转发——扩展收到 0 时关闭当前窗口的激活 tab），省略时关本会话的 lastTab，都没有才落到激活 tab |
 | `lock_tab` | `tab_id?` | `{locked,tab_id,url,title}` | 省略 = server 用 `list_tabs` 的 active 项解析可见 tab；**按 MCP 会话隔离**（见下） |
 | `unlock_tab` | — | `{locked,previous_tab_id}` | lock 免疫；只影响本会话的锁 |
 
@@ -101,7 +101,7 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 - 被拒的调用不产生任何工具命令（`close_tab` 判定可见性所需的一次 `list_tabs` 除外——目标为 0、持有者与 off 模式下都没有这次往返）；无法判定可见性（扩展未连接、list_tabs 失败、无 active 项）按可见处理。
 - 日志行写到 server 的 stderr，格式 `[input_lease] mode=<m> tool=<t> session=<s> verdict=<v> holder=<h> purpose=<p> expires_in_s=<n>`：字段顺序固定、一条判定一个物理行，值是裸 token 或 JSON 字符串字面量（读法见 docs/OPERATIONS.md §3.7，权威定义见 PLAN-INPUT-LEASE.md §11.4 P2-4 执行记录）。归因注意：`session=` 是 mcp-go 会话 ID，不指名客户端；**纯 CLI 取得的租约对任何 MCP 会话都算非持有者**——混用 MCP 与 CLI 时按 PLAN-INPUT-LEASE.md §3.2 的混合流程（MCP acquire → CLI `lease adopt`）。
-- 44.3 目前 `mode` 未配置（即 `off`，2026-12-19 的 `129cc90` 构建）；切 advisory / strict 的操作步骤见 docs/OPERATIONS.md §4。
+- 44.3 目前运行 `129cc90` 构建（2026-12-19 部署）：该构建没有任何代码读取 `mode`——没有强制、也没有 `[input_lease]` 日志，无论配置写什么；切 advisory / strict 需先换上含钩子的二进制，操作步骤见 docs/OPERATIONS.md §4。
 
 | 工具 | 参数 | 成功返回 | 失败返回 |
 |------|------|---------|---------|
@@ -139,7 +139,7 @@ websocket:
   read_limit: 67108864          # 默认 64<<20
 browser:
   default_wait_until: "networkidle"   # 简化实现：load 事件 + 500ms（非真 networkidle）
-  default_timeout: 30000              # ms；Hub 侧等待 = max(该值,10s)+10s
+  default_timeout: 30000              # ms；Hub 侧等待 = （该值 ≥ 10s 时取该值，否则取 60s）+ 10s
   screenshot_format: "jpeg"
   screenshot_quality: 80
   max_content_length: 500000
@@ -150,7 +150,7 @@ input_lease:
   default_ttl_s: 120            # 未指定 ttl_s 时的租期（秒）
   max_ttl_s: 600                # ttl_s 上限（下限固定 10 秒）
   max_wait_s: 30                # 服务端单次阻塞等待上限（秒，不变量 I7）
-  mode: "off"                   # off | advisory | strict；advisory 警告 + 日志、strict 拒绝（钩子已落地，44.3 当前 off）
+  mode: "off"                   # off | advisory | strict；advisory 警告 + 日志、strict 拒绝（钩子已落地；44.3 当前的 129cc90 构建不含钩子，无强制）
 ```
 
 - `input_lease` 段可整体省略（含升级前的旧配置文件）：文件里没写的字段、以及整个段不存在，都保留默认值，所以升级前的配置文件原样可用。

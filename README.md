@@ -340,7 +340,7 @@ A `lease` CLI (`hermes-browser lease status|acquire|adopt|exec|release`) drives 
 | `switch_tab` | `tab_id` (req) | `{switched, url, title}` |
 | `new_tab` | `url?` | `{tab_id, url, title}` |
 | `close_tab` | `tab_id?` | `{closed}` |
-| `lock_tab` | `tab_id?` (omit = server resolves the visible tab; lock is per MCP session) | `{locked, tab_id, url, title}` |
+| `lock_tab` | `tab_id?` (omit = server resolves the active tab via `list_tabs`; lock is per MCP session) | `{locked, tab_id, url, title}` |
 | `unlock_tab` | (none) | `{locked, previous_tab_id}` |
 
 ### Navigation & Screenshot
@@ -407,16 +407,17 @@ Pure server state (internal/lease + internal/mcp/lease_tools.go): these four nev
 | `TIMEOUT` | Operation timed out | Increase timeout, check page state |
 | `NAVIGATION_ERROR` | Page navigation failed | Check URL, network, login |
 | `JS_EXECUTION_ERROR` | JavaScript threw (incl. page CSP/Trusted Types rejecting eval, e.g. Gemini) | Use static-injection tools instead (`get_content`, `get_field_state`, `resync_input`) |
-| `TAB_NOT_FOUND` | Tab ID doesn't exist | Run `list_tabs` to refresh |
+| `TAB_NOT_FOUND` | Protocol-level "no such tab" code; the extension raises it only when the routed tab id is 0 (e.g. `switch_tab` without a usable id) — a tab id that no longer exists surfaces as `UNKNOWN` instead | Pass a real `tab_id` (`list_tabs` to get one) |
 | `TAB_CLOSED` | Tab was closed (a protocol constant the extension never emits) | Use a different tab |
+| `UNKNOWN` | Extension catch-all (`err.code \|\| 'UNKNOWN'`): typically a Chrome API rejection on a closed tab or a failed injection/communication on a restricted page; the message is Chrome's own text and locale-dependent | `list_tabs` to confirm the tab still exists, then re-target |
 | `NO_EXTENSION_CONNECTED` | Extension disconnected (also during its 1-30s reconnect window) | Check popup connection status, retry shortly |
-| `PERMISSION_DENIED` | Restricted page (chrome:// etc. cannot be injected) | Use a regular http(s) page |
+| `PERMISSION_DENIED` | Restricted page (chrome:// etc. cannot be injected) — a protocol constant nobody emits today; such failures actually surface as `UNKNOWN` / `JS_EXECUTION_ERROR` | Use a regular http(s) page |
 | `TAB_NOT_VISIBLE` | `screenshot` target is not the visible tab of its window (never auto-activates) | `switch_tab` first |
 | `TAB_LOCKED` | `new_tab` called while a tab lock is active | `navigate` loads inside the locked tab, or `unlock_tab` first |
-| `NO_TAB` | `screenshot`/`execute_js` without a resolvable tab (refuses to guess) | `lock_tab` or pass `tab_id` |
+| `NO_TAB` | `screenshot`/`execute_js` without a resolvable tab (refuses to guess), or `lock_tab` without `tab_id` when no active tab can be resolved (fail-safe: no lock is set) | `lock_tab` or pass `tab_id` |
 | `LEASE_HELD` | The input lease is held by someone else and `input_lease_acquire` did not get it — immediately when `wait_s` is 0 (the default), or after a positive `wait_s` ran out; in `strict` mode a non-holder's foreground-changing tool call also returns it (rejected, not executed) | Wait client-side (single `wait_s` ≤ 30) or coordinate with the holder; `input_lease_status` shows holder & remaining seconds |
 | `LEASE_NOT_OWNER` | The caller of `input_lease_renew`/`input_lease_release` is not the current holder (expired, released, taken over, or server restarted) | Re-acquire |
-| `LEASE_REQUIRED` | `strict` mode: the caller does not hold the input lease but called a foreground-changing tool (`switch_tab`, `new_tab`, unlocked `navigate`, `close_tab` of the visible tab) and the call was not executed; in `advisory` mode the same text appears as a `Warning` appended after the tool result, which still executes | Acquire first (`input_lease_acquire`), then retry |
+| `LEASE_REQUIRED` | `strict` mode: the caller does not hold the input lease but called a foreground-changing tool (`switch_tab`, `new_tab`, unlocked `navigate`, `close_tab` of the visible tab) and the call was not executed; in `advisory` mode the same code appears as a `Warning` with different wording (`Warning [LEASE_REQUIRED]: the input lease is not held by this session; strict mode would reject <tool>`) appended after the tool result, which still executes | Acquire first (`input_lease_acquire`), then retry |
 
 ---
 
