@@ -11,6 +11,7 @@ package mcp
 // slot, and the test goroutine reports after the join.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -302,7 +303,7 @@ func TestConcurrentHandlerMixedTraffic(t *testing.T) {
 					// error), or the active-tab fallback, which fails fast
 					// with ErrNoExtensionConnected because no extension is
 					// connected. Anything else is a regression.
-					id, err := s.getActiveTabID(args)
+					id, err := s.getActiveTabID(context.Background(), args)
 					if err != nil && !errors.Is(err, ws.ErrNoExtensionConnected) {
 						fail.add("getActiveTabID(gi=%d) returned unexpected error: %v", gi, err)
 					} else if err == nil && id < 0 {
