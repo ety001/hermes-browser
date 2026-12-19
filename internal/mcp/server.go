@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
@@ -246,73 +245,148 @@ func (s *Server) storeTabState(sess string, locked, last int) {
 // phases find every send in one place (P2-4 will add the lease hook).
 //
 // P2-3 adds the one piece of behavior the funnel exists for: when a command
-// routed to a specific tab (tabID > 0; tab_id-less commands route nowhere in
-// particular) comes back with the extension's "tab does not exist" verdict
-// (tabGoneOnTheWire) and that tab is still exactly the calling session's
-// lock, the session's lock is dropped — server-side replacement for the
+// that was routed to a specific tab (tabID > 0; tab_id-less commands route
+// nowhere in particular) comes back with an error, and that tab is still
+// exactly the calling session's lock, the lock is released iff the tab is
+// really gone (releaseLockIfTabGone) — the server-side replacement for the
 // extension's own auto-release on tab close (background.js onRemoved), which
 // cannot see the per-session lock. The response itself is returned
 // untouched: the caller still sees this call's error, and only the NEXT
 // operation resolves a live tab.
 //
-// lock_tab / unlock_tab commands themselves never trigger the release, and
-// the connect-time legacy-lock cleanup (NewServer's hook) passes tabID 0,
-// which is excluded too.
+// Tab-less commands can never trigger it (releaseCheckDue): lock_tab /
+// unlock_tab and list_tabs, and every tabID <= 0 call — which covers the
+// connect-time legacy-lock cleanup (NewServer's hook) and the verification
+// list_tabs that releaseLockIfTabGone itself sends, so the release can never
+// recurse.
 func (s *Server) sendCmd(ctx context.Context, method string, params any, tabID int) (*ws.Response, error) {
 	resp, err := s.hub.SendCommand(method, params, tabID)
-	if err == nil && resp != nil && tabID > 0 &&
-		method != ws.MethodLockTab && method != ws.MethodUnlockTab &&
-		tabGoneOnTheWire(resp) {
-		s.clearLockedTabIfEqualTo(ctx, tabID)
+	if err == nil && resp != nil && resp.Status == "error" && releaseCheckDue(method, tabID) {
+		s.releaseLockIfTabGone(ctx, tabID, resp)
 	}
 	return resp, err
 }
 
-// extCodeNoTab / extCodeUnknown are extension-side codes that have no
-// constant in internal/ws/protocol.go because the hub itself never sends
-// them — only the extension puts them on the wire (extension/background.js).
-const (
-	extCodeNoTab   = "NO_TAB"
-	extCodeUnknown = "UNKNOWN"
-)
+// extCodeNoTab is the one extension-side code that has no constant in
+// internal/ws/protocol.go because the hub itself never sends it — only the
+// extension puts it on the wire (extension/background.js).
+const extCodeNoTab = "NO_TAB"
 
-// tabGoneOnTheWire decides whether resp says "the tab this command was
-// routed to does not exist", trusting only verdicts the extension actually
-// emits (docs/PLAN-INPUT-LEASE.md §11.4 P2-3; verified against
-// extension/background.js — the plan's TAB_CLOSED code is never sent):
-//
-//   - TAB_NOT_FOUND and NO_TAB are trusted outright. background.js throws
-//     them only when the routed id is falsy (switch_tab's "tab_id is
-//     required" guard, screenshot/execute_js "requires a tab_id", lock_tab's
-//     "No active tab found"), so behind a non-zero tab_id they cannot occur
-//     today — they are kept because they are the protocol-level "no such
-//     tab" codes (internal/ws/protocol.go) and a future source must not
-//     silently bypass the release.
-//   - For a non-zero id that no longer exists background.js has NO dedicated
-//     code: the chrome.tabs / chrome.scripting rejection (a plain Error
-//     without a code property) falls into the catch-all
-//     `code: err.code || 'UNKNOWN'` (handleBackgroundCommand /
-//     forwardToContentScript), and execute_js's wrapper turns the same
-//     rejection into JS_EXECUTION_ERROR. Both carry Chrome's message "No tab
-//     with id: N.", so the message — not the code alone — is matched;
-//     ordinary script failures (JS_EXECUTION_ERROR) and other unknown
-//     failures (UNKNOWN) then release nothing. The message prefix is
-//     Chrome's English text: on a non-English Chrome this fallback degrades
-//     to "no release" — the pre-P2-3 behavior, fail-safe.
-//
-// TAB_LOCKED / TAB_NOT_VISIBLE (tab exists), ELEMENT_NOT_FOUND, TIMEOUT,
-// NAVIGATION_ERROR and UNKNOWN_METHOD are explicitly not tab-gone.
-func tabGoneOnTheWire(resp *ws.Response) bool {
-	if resp.Status != "error" {
+// releaseCheckDue reports whether an error response to this command may
+// lead to a tab-lock release: only commands routed to a specific tab, and
+// never the tab-less ones. list_tabs is excluded explicitly (not only by
+// its tabID 0) because it is the verifier — an error from it says nothing
+// about any one tab, and letting it re-enter would let a failing verifier
+// verify itself.
+func releaseCheckDue(method string, tabID int) bool {
+	if tabID <= 0 {
 		return false
 	}
+	switch method {
+	case ws.MethodLockTab, ws.MethodUnlockTab, ws.MethodListTabs:
+		return false
+	}
+	return true
+}
+
+// releaseLockIfTabGone releases the calling session's tab lock when the
+// command it just sent to tabID came back with resp, an error response,
+// and the tab is really gone. Two steps, both required:
+//
+//  1. tabID must be that session's lock RIGHT NOW (sessionID(ctx); the
+//     shared "" entry for session-less callers). An error on an explicit
+//     tab_id, or on the session's last tab while it is unlocked, releases
+//     nothing — and skips the round trip of step 2 entirely.
+//  2. The tab must be gone:
+//     - tabGoneOnTheWire(resp): a definite no-such-tab verdict releases at
+//     once, with no extra round trip.
+//     - any OTHER error (UNKNOWN, JS_EXECUTION_ERROR, TIMEOUT,
+//     ELEMENT_NOT_FOUND, TAB_LOCKED, …) proves nothing on its own — for a
+//     closed tab the real extension answers UNKNOWN / JS_EXECUTION_ERROR
+//     with whatever text Chrome's API rejection carries, which the server
+//     must not try to read (it is not a protocol field; see
+//     tabGoneOnTheWire). So the extension's own tab list decides: one
+//     list_tabs, and the lock goes only if tabID is absent from a
+//     successfully parsed list. Tab still listed, or list_tabs failing
+//     (extension gone, error status, unparseable data) → no release:
+//     fail-safe, the lock survives until a later command can prove the tab
+//     is gone.
+//
+// The release is the compare-and-clear of clearLockedTabIfEqualTo, so a
+// lock_tab that moved this session's lock elsewhere during the round trip
+// is never clobbered; last and every other session stay untouched.
+func (s *Server) releaseLockIfTabGone(ctx context.Context, tabID int, resp *ws.Response) {
+	sess := sessionID(ctx)
+	if s.lockedTab(sess) != tabID {
+		return
+	}
+	if tabGoneOnTheWire(resp) {
+		s.clearLockedTabIfEqualTo(ctx, tabID)
+		return
+	}
+	if present, verified := s.tabListedByExtension(ctx, tabID); verified && !present {
+		s.clearLockedTabIfEqualTo(ctx, tabID)
+	}
+}
+
+// tabGoneOnTheWire reports whether resp is, by its code alone, a definite
+// "the tab this command was routed to does not exist" verdict. Only the
+// protocol-level no-such-tab codes count (internal/ws/protocol.go; verified
+// against extension/background.js — the plan's TAB_CLOSED is never sent):
+//
+//   - TAB_NOT_FOUND and NO_TAB. background.js throws them only when the
+//     routed id is falsy (switch_tab's "tab_id is required" guard,
+//     screenshot / execute_js "requires a tab_id", lock_tab's "No active
+//     tab found"), so behind a non-zero tab_id they cannot occur today;
+//     they are still trusted because they are the codes' defined meaning and
+//     a future source must not have to bypass the release.
+//   - For a non-zero id that no longer exists the extension has NO dedicated
+//     code: the chrome.tabs / chrome.scripting rejection is a plain Error
+//     without a code property, which falls into the catch-all
+//     `code: err.code || 'UNKNOWN'` (handleBackgroundCommand /
+//     forwardToContentScript), or into JS_EXECUTION_ERROR through
+//     execute_js's wrapper. The message beside those codes is Chrome's API
+//     text, not a protocol field — nothing here matches it; such responses
+//     are settled by the list_tabs verification instead.
+//
+// Everything else (UNKNOWN, JS_EXECUTION_ERROR, TIMEOUT, ELEMENT_NOT_FOUND,
+// NAVIGATION_ERROR, TAB_LOCKED, TAB_NOT_VISIBLE, TAB_CLOSED, …) is "not
+// proven either way" and goes to the verification.
+func tabGoneOnTheWire(resp *ws.Response) bool {
 	switch resp.Code {
 	case ws.ErrCodeTabNotFound, extCodeNoTab:
 		return true
-	case extCodeUnknown, ws.ErrCodeJSExecutionError:
-		return strings.Contains(strings.ToLower(resp.Error), "no tab with id")
 	}
 	return false
+}
+
+// tabListedByExtension asks the Extension for its tab list and reports
+// whether tabID is in it. verified is false whenever the list could not be
+// obtained and parsed — transport error, error status, or data that is not
+// an array — and then present is meaningless: the caller must release
+// nothing.
+//
+// The request goes through sendCmd with tabID 0, so it can never enter the
+// release path itself (no recursion).
+func (s *Server) tabListedByExtension(ctx context.Context, tabID int) (present, verified bool) {
+	resp, err := s.sendCmd(ctx, ws.MethodListTabs, nil, 0)
+	if err != nil || resp == nil || resp.Status != "success" {
+		return false, false
+	}
+	tabs, ok := resp.Data.([]any)
+	if !ok {
+		return false, false
+	}
+	for _, t := range tabs {
+		tab, ok := t.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, ok := tab["id"].(float64); ok && int(id) == tabID {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // clearLockedTabIfEqualTo releases the calling session's tab lock when — and

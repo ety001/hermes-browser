@@ -8,12 +8,16 @@ package mcp
 //     lock-class frame left is the connect hook's single unlock_tab, which
 //     every test consumes explicitly and whose exactly-once-per-connect
 //     behavior is pinned on its own.
-//   - a session whose locked tab is answered with the extension's real
-//     "tab does not exist" verdicts has its lock released server-side: the
-//     caller still sees that one error, the next tab_id-less operation
-//     resolves a live tab (session last, or the active tab from list_tabs),
-//     last is untouched, other sessions keep their locks, and unlocked
-//     sessions receiving the same verdicts change no state.
+//   - a session whose locked tab is gone has its lock released server-side
+//     by the next command routed there: a definite no-such-tab code
+//     (TAB_NOT_FOUND / NO_TAB) releases at once; ANY other error is settled
+//     by one list_tabs — absent from the list releases, still listed or a
+//     failing list_tabs keeps the lock (language-independent: no message
+//     text is ever read). The caller still sees that one error; the next
+//     tab_id-less operation resolves a live tab (session last, or the
+//     active tab from list_tabs); last is untouched, other sessions keep
+//     their locks, and nothing happens for commands that address no tab or
+//     another tab than the session's lock.
 //   - tab_id-less lock_tab resolves the active tab server-side from
 //     list_tabs (one list_tabs frame on the wire, no lock_tab frame).
 //   - the connect hook clears a legacy extension-side lock that a pre-P2-3
@@ -34,6 +38,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,18 +51,25 @@ import (
 
 // routingExtension stands in for the Chrome extension with configurable
 // command routing: respond decides the Response for every incoming request,
-// and every request is recorded in frames in arrival order — including the
-// connect hook's unlock_tab, so tests can prove exactly what was sent.
+// drop (optional) closes the connection instead of answering, and every
+// request is recorded in frames in arrival order — including the connect
+// hook's unlock_tab, so tests can prove exactly what was sent. Both fields
+// are fixed before the first connection and never written afterwards (the
+// read loop reads them without a lock).
 type routingExtension struct {
 	srv     *httptest.Server
 	frames  chan ws.Request
 	respond func(req ws.Request) ws.Response
+	drop    func(req ws.Request) bool
 }
 
-func startRoutingExtension(t *testing.T, respond func(req ws.Request) ws.Response) *routingExtension {
+func startRoutingExtension(t *testing.T, respond func(req ws.Request) ws.Response, drop ...func(req ws.Request) bool) *routingExtension {
 	t.Helper()
 	readCtx, cancelRead := context.WithCancel(context.Background())
 	re := &routingExtension{frames: make(chan ws.Request, 256), respond: respond}
+	if len(drop) > 0 {
+		re.drop = drop[0]
+	}
 	re.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := wslib.Accept(w, r, &wslib.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
@@ -77,6 +89,9 @@ func startRoutingExtension(t *testing.T, respond func(req ws.Request) ws.Respons
 			case re.frames <- req:
 			default:
 			}
+			if re.drop != nil && re.drop(req) {
+				return // recorded, never answered: the connection just dies
+			}
 			answer := re.respond(req)
 			answer.ID = req.ID
 			out, _ := json.Marshal(answer)
@@ -92,24 +107,52 @@ func startRoutingExtension(t *testing.T, respond func(req ws.Request) ws.Respons
 	return re
 }
 
+// registerBounded hands conn to ws.NewClient on its own goroutine and fails
+// the test — instead of hanging until the package timeout — if registration
+// does not complete within 5 seconds. RegisterClient runs the connect hook;
+// were the hook ever invoked synchronously while the hub lock is held,
+// NewClient would never return (the hook's SendCommand needs that lock),
+// and this bound turns that deadlock into a plain failure.
+func registerBounded(t *testing.T, conn *wslib.Conn, s *Server) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		ws.NewClient(context.Background(), conn, s.hub)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		_ = conn.Close(wslib.StatusNormalClosure, "")
+		t.Fatal("RegisterClient did not return within 5s — the connect hook must run after the hub lock is released")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.IsExtensionConnected() {
+		if time.Now().After(deadline) {
+			t.Fatal("the hub never registered the stub extension")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// dialExtension opens a WebSocket connection to the stub at url and hands
+// it to s's hub through registerBounded. The client side of the connection
+// is closed at cleanup.
+func dialExtension(t *testing.T, url string, s *Server) {
+	t.Helper()
+	conn, _, err := wslib.Dial(context.Background(), "ws"+strings.TrimPrefix(url, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial the stub extension: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
+	registerBounded(t, conn, s)
+}
+
 // connect dials the routing extension and registers the connection with s's
 // hub (same shape as the other stubs' connect methods).
 func (re *routingExtension) connect(t *testing.T, s *Server) {
 	t.Helper()
-	conn, _, err := wslib.Dial(context.Background(), "ws"+strings.TrimPrefix(re.srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("dial the routing extension: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
-	ws.NewClient(context.Background(), conn, s.hub)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !s.IsExtensionConnected() {
-		if time.Now().After(deadline) {
-			t.Fatal("the hub never registered the routing extension")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	dialExtension(t, re.srv.URL, s)
 }
 
 // awaitFrame reads frames until a request with the given method arrives
@@ -425,56 +468,436 @@ func TestLockReleaseFallsBackToActiveTabAndSparesUnlockedSessions(t *testing.T) 
 	}
 }
 
-// TestLockReleaseVerdictTable pins which response codes release a session's
-// lock and which do not, each on its own locked session. Released: the
-// protocol-level "no such tab" codes (TAB_NOT_FOUND / NO_TAB) and the codes
-// Chrome's missing-tab rejection actually surfaces as (UNKNOWN, and
-// JS_EXECUTION_ERROR via execute_js's wrapper) when the message says
-// "no tab with id". Not released: ordinary script failures, unknown errors
-// without that message, and TAB_LOCKED / TAB_NOT_VISIBLE — those tabs exist.
+// listAnswer scripts how a stub answers list_tabs during a release check.
+type listAnswer int
+
+const (
+	listAbsent      listAnswer = iota // success: tabs 5 (active) and 9 — 42 is not there
+	listEmpty                         // success: no tabs at all
+	listPresent                       // success: tabs 5 (active), 9 and 42
+	listErrorStatus                   // status error (EXT_FAIL)
+	listNotAList                      // success, but a map where the array should be
+	listDropOnList                    // closes the connection when list_tabs arrives
+)
+
+func listTabsAnswer(kind listAnswer) ws.Response {
+	switch kind {
+	case listEmpty:
+		return ws.Response{Status: "success", Data: []any{}}
+	case listPresent:
+		return ws.Response{Status: "success", Data: []any{
+			map[string]any{"id": float64(5), "active": true, "url": "https://active.example", "title": "Active"},
+			map[string]any{"id": float64(9), "active": false, "url": "https://nine.example", "title": "Nine"},
+			map[string]any{"id": float64(42), "active": false, "url": "https://gone.example", "title": "Still here"},
+		}}
+	case listErrorStatus:
+		return ws.Response{Status: "error", Code: "EXT_FAIL", Error: "boom"}
+	case listNotAList:
+		return ws.Response{Status: "success", Data: map[string]any{"echo_tab_id": float64(0)}}
+	default: // listAbsent, listDropOnList (dropped before the answer is used)
+		return ws.Response{Status: "success", Data: []any{
+			map[string]any{"id": float64(5), "active": true, "url": "https://active.example", "title": "Active"},
+			map[string]any{"id": float64(9), "active": false, "url": "https://nine.example", "title": "Nine"},
+		}}
+	}
+}
+
+// wireSummary renders frames as "method:tab" strings in arrival order.
+func wireTrace(frames []ws.Request) []string {
+	out := make([]string, 0, len(frames))
+	for _, fr := range frames {
+		out = append(out, fmt.Sprintf("%s:%d", fr.Method, fr.TabID))
+	}
+	return out
+}
+
+// TestLockReleaseVerdictTable pins, per response shape, whether a failed
+// command on the session's locked tab releases the lock and what it cost on
+// the wire. The verdict is language-independent: TAB_NOT_FOUND / NO_TAB
+// release at once with no round trip; every other code — with Chrome's
+// English message, a non-English one, or no message at all — is settled by
+// exactly one list_tabs and releases only if the locked tab is missing from
+// a successfully parsed list. Tab still listed, or list_tabs failing (error
+// status, not an array, connection dropped), keeps the lock.
 func TestLockReleaseVerdictTable(t *testing.T) {
+	const gone = 42
+	const english = "No tab with id: 42."
 	cases := []struct {
-		name         string
-		code         string
-		errMsg       string
-		wantReleased bool
+		name       string
+		code, msg  string
+		list       listAnswer
+		wantLocked int // the session's lock after the call
+		wantVerify int // list_tabs frames the call put on the wire (-1: any)
 	}{
-		{"TAB_NOT_FOUND releases", ws.ErrCodeTabNotFound, "Tab 42 not found", true},
-		{"NO_TAB releases", extCodeNoTab, "no tab", true},
-		{"UNKNOWN with Chrome's missing-tab message releases", extCodeUnknown, "No tab with id: 42.", true},
-		{"JS_EXECUTION_ERROR with Chrome's missing-tab message releases", ws.ErrCodeJSExecutionError, "No tab with id: 42.", true},
-		{"UNKNOWN without the message does not release", extCodeUnknown, "Something else broke", false},
-		{"JS_EXECUTION_ERROR without the message does not release", ws.ErrCodeJSExecutionError, "eval failed: page CSP", false},
-		{"TAB_LOCKED is not tab-gone", "TAB_LOCKED", "Tab lock active (tab 42)", false},
-		{"TAB_NOT_VISIBLE is not tab-gone", "TAB_NOT_VISIBLE", "not the visible tab", false},
-		{"ELEMENT_NOT_FOUND is not tab-gone", ws.ErrCodeElementNotFound, "no match", false},
-		{"TIMEOUT is not tab-gone", ws.ErrCodeTimeout, "timed out", false},
+		// Definite no-such-tab codes: released at once, no round trip.
+		{"TAB_NOT_FOUND releases without a round trip", ws.ErrCodeTabNotFound, "Tab 42 not found", listPresent, 0, 0},
+		{"NO_TAB releases without a round trip", extCodeNoTab, "no tab", listPresent, 0, 0},
+
+		// Any other error while the list lacks the tab: released, one round trip.
+		{"UNKNOWN with Chrome's English message releases", "UNKNOWN", english, listAbsent, 0, 1},
+		{"UNKNOWN with a non-English message releases", "UNKNOWN", "找不到编号为 42 的标签页。", listAbsent, 0, 1},
+		{"JS_EXECUTION_ERROR with a non-English message releases", ws.ErrCodeJSExecutionError, "找不到编号为 42 的标签页。", listAbsent, 0, 1},
+		{"TIMEOUT with no message at all releases", ws.ErrCodeTimeout, "", listAbsent, 0, 1},
+		{"NAVIGATION_ERROR with no message releases", ws.ErrCodeNavigationError, "", listAbsent, 0, 1},
+		{"TAB_CLOSED (the plan's assumed code) is verified like any other", ws.ErrCodeTabClosed, "Tab has been closed", listAbsent, 0, 1},
+		{"an empty tab list means the tab is gone", "UNKNOWN", "anything", listEmpty, 0, 1},
+
+		// The tab is still listed: no error code releases the lock.
+		{"UNKNOWN, tab still listed: kept", "UNKNOWN", english, listPresent, gone, 1},
+		{"JS_EXECUTION_ERROR, tab still listed: kept", ws.ErrCodeJSExecutionError, english, listPresent, gone, 1},
+		{"TIMEOUT, tab still listed: kept", ws.ErrCodeTimeout, "", listPresent, gone, 1},
+		{"ELEMENT_NOT_FOUND, tab still listed: kept", ws.ErrCodeElementNotFound, "no match", listPresent, gone, 1},
+		{"TAB_LOCKED, tab still listed: kept", "TAB_LOCKED", "Tab lock active (tab 42)", listPresent, gone, 1},
+		{"TAB_NOT_VISIBLE, tab still listed: kept", "TAB_NOT_VISIBLE", "not the visible tab", listPresent, gone, 1},
+
+		// list_tabs cannot confirm: nothing is released.
+		{"list_tabs error status: kept", "UNKNOWN", english, listErrorStatus, gone, 1},
+		{"list_tabs not an array: kept", "UNKNOWN", english, listNotAList, gone, 1},
+		{"list_tabs connection dropped: kept", "UNKNOWN", english, listDropOnList, gone, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			re := startRoutingExtension(t, func(req ws.Request) ws.Response {
-				if req.TabID == 42 {
-					return ws.Response{Status: "error", Code: tc.code, Error: tc.errMsg}
+				if req.TabID == gone && req.Method != ws.MethodListTabs {
+					return ws.Response{Status: "error", Code: tc.code, Error: tc.msg}
+				}
+				if req.Method == ws.MethodListTabs {
+					return listTabsAnswer(tc.list)
 				}
 				return ws.Response{Status: "success", Data: map[string]any{"echo_tab_id": float64(req.TabID)}}
-			})
+			}, func(req ws.Request) bool { return tc.list == listDropOnList && req.Method == ws.MethodListTabs })
 			s := newTestServer()
 			re.connect(t, s)
 			consumeConnectUnlock(t, re.frames)
 
 			ctx := leaseSessionCtx(s, "verdict")
-			lockSessionTab(t, s, ctx, 42)
-			contentAsText(t, s, ctx, nil) // routed 42 → the scripted verdict
-			awaitFrame(t, re.frames, ws.MethodGetContent)
+			lockSessionTab(t, s, ctx, gone)
+			s.setLastTab("verdict", 7)
+			text := contentAsText(t, s, ctx, nil) // routed to 42 → the scripted verdict
+			expectText(t, "the failing call's own answer", text, fmt.Sprintf("Error [%s]: %s", tc.code, tc.msg))
 
-			want := 42
-			if tc.wantReleased {
-				want = 0
+			if got := s.lockedTab("verdict"); got != tc.wantLocked {
+				t.Errorf("lockedTab(verdict) = %d after code %s / list %d, want %d", got, tc.code, tc.list, tc.wantLocked)
 			}
-			if got := s.lockedTab("verdict"); got != want {
-				t.Fatalf("lockedTab(verdict) = %d after code %s, want %d", got, tc.code, want)
+			if got := s.lastTab("verdict"); got != 7 {
+				t.Errorf("lastTab(verdict) = %d, want 7 (a release, or no release, never writes last)", got)
+			}
+
+			frames := drainAll(t, re.frames, 150*time.Millisecond)
+			verify := 0
+			for _, fr := range frames {
+				switch {
+				case fr.Method == ws.MethodListTabs:
+					verify++
+					if fr.TabID != 0 || fr.Params != nil {
+						t.Errorf("verification list_tabs frame = %+v, want tab_id 0 and no params", fr)
+					}
+				case fr.Method == ws.MethodGetContent && fr.TabID == gone:
+				default:
+					t.Errorf("unexpected frame on the wire: %+v", fr)
+				}
+			}
+			if tc.wantVerify >= 0 && verify != tc.wantVerify {
+				t.Errorf("verification round trips = %d, want %d (wire %v)", verify, tc.wantVerify, wireTrace(frames))
 			}
 		})
+	}
+}
+
+// switchAsText drives switch_tab (an explicit-tab tool: its tab_id is not
+// overridden by a session lock) and returns the tool text.
+func switchAsText(t *testing.T, s *Server, ctx context.Context, tabID int) string {
+	t.Helper()
+	res, err := s.handleSwitchTab(ctx, mcplib.CallToolRequest{
+		Params: mcplib.CallToolParams{Name: "switch_tab", Arguments: map[string]any{"tab_id": float64(tabID)}},
+	})
+	if err != nil {
+		t.Fatalf("switch_tab unexpected error: %v", err)
+	}
+	return toolText(t, res)
+}
+
+// TestLockReleaseVerificationRoundTripBound pins where the one extra
+// list_tabs round trip happens and that it never exceeds one per failed
+// command: only when the session has a lock AND the command was routed to
+// exactly that tab. Commands addressing no tab, another tab, the tab-less
+// methods (lock_tab / unlock_tab / list_tabs), successful commands and
+// unlocked sessions put nothing but themselves on the wire — even when the
+// extension's list would in fact lack the locked tab, so that a check keyed
+// on the session's lock instead of the routed tab would show up here.
+func TestLockReleaseVerificationRoundTripBound(t *testing.T) {
+	const gone = 42
+	var tabOK, listWorks atomic.Bool // switched by the test between steps
+	re := startRoutingExtension(t, func(req ws.Request) ws.Response {
+		switch req.Method {
+		case ws.MethodListTabs:
+			if listWorks.Load() {
+				return listTabsAnswer(listAbsent)
+			}
+			// The verifier can never confirm anything while this is off, so
+			// every failing command would try again: what the bound is
+			// tested against.
+			return ws.Response{Status: "error", Code: "EXT_FAIL", Error: "boom"}
+		case ws.MethodLockTab, ws.MethodUnlockTab:
+			return ws.Response{Status: "error", Code: ws.ErrCodeTabNotFound, Error: "Tab 42 not found"}
+		}
+		if req.TabID == 42 && tabOK.Load() {
+			return ws.Response{Status: "success", Data: map[string]any{"echo_tab_id": float64(req.TabID)}}
+		}
+		if req.TabID == 42 || req.TabID == 0 || req.TabID == 77 {
+			return ws.Response{Status: "error", Code: "UNKNOWN", Error: fmt.Sprintf("No tab with id: %d.", req.TabID)}
+		}
+		return ws.Response{Status: "success", Data: map[string]any{"echo_tab_id": float64(req.TabID)}}
+	})
+	s := newTestServer()
+	re.connect(t, s)
+	consumeConnectUnlock(t, re.frames)
+
+	ctx := leaseSessionCtx(s, "bound")
+	ctxFree := leaseSessionCtx(s, "bound-free")
+	check := func(what string, run func(), want []string) {
+		t.Helper()
+		drainAll(t, re.frames, 0) // leftovers of the previous step are not this step's
+		run()
+		got := wireTrace(drainAll(t, re.frames, 150*time.Millisecond))
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: wire = %v, want %v", what, got, want)
+		}
+	}
+	wantLock := func(want int) {
+		t.Helper()
+		if got := s.lockedTab("bound"); got != want {
+			t.Errorf("lockedTab(bound) = %d, want %d", got, want)
+		}
+	}
+
+	lockSessionTab(t, s, ctx, gone)
+	// A failing command on the lock: the command plus ONE list_tabs.
+	check("failed command on the lock", func() { contentAsText(t, s, ctx, nil) },
+		[]string{"get_content:42", "list_tabs:0"})
+	// The next failing command pays exactly one round trip again — the
+	// bound is per command, nothing accumulates.
+	check("second failed command on the lock", func() { contentAsText(t, s, ctx, nil) },
+		[]string{"get_content:42", "list_tabs:0"})
+	wantLock(gone) // list_tabs failed both times: nothing released
+
+	// Successful command on the lock: no verification.
+	tabOK.Store(true)
+	check("successful command on the lock", func() { switchAsText(t, s, ctx, gone) },
+		[]string{"switch_tab:42"})
+	tabOK.Store(false)
+
+	// Tab-less methods answered with the definite code: exempt, nothing.
+	check("lock_tab sent for the locked tab", func() {
+		_, _ = s.sendCmd(ctx, ws.MethodLockTab, nil, gone)
+	}, []string{"lock_tab:42"})
+	check("unlock_tab sent for the locked tab", func() {
+		_, _ = s.sendCmd(ctx, ws.MethodUnlockTab, nil, gone)
+	}, []string{"unlock_tab:42"})
+	check("list_tabs routed with a tab id (not a tab verdict)", func() {
+		_, _ = s.sendCmd(ctx, ws.MethodListTabs, nil, gone)
+	}, []string{"list_tabs:42"})
+	wantLock(gone)
+
+	// From here list_tabs works and does NOT list 42: a check keyed on the
+	// session's lock rather than on the routed tab would release it below.
+	listWorks.Store(true)
+	// A command addressing tab 0 while the session is locked: no round trip.
+	check("tab_id 0 command while locked", func() {
+		_, _ = s.sendCmd(ctx, ws.MethodGetContent, nil, 0)
+	}, []string{"get_content:0"})
+	// Another tab than the lock: no round trip.
+	check("command on another tab than the lock", func() {
+		switchAsText(t, s, ctx, 77)
+	}, []string{"switch_tab:77"})
+	wantLock(gone)
+
+	// The real thing: the locked tab is gone and the list proves it — one
+	// command, one verification, released, and no third frame.
+	check("failed command on the lock, list confirms", func() { contentAsText(t, s, ctx, nil) },
+		[]string{"get_content:42", "list_tabs:0"})
+	wantLock(0)
+
+	// An unlocked session (last tab only): a failure costs nothing extra.
+	s.setLastTab("bound-free", 9)
+	check("unlocked session, failing command", func() {
+		switchAsText(t, s, ctxFree, gone)
+	}, []string{"switch_tab:42"})
+	if got := s.lockedTab("bound-free"); got != 0 {
+		t.Fatalf("lockedTab(bound-free) = %d, want 0", got)
+	}
+	if got := s.lastTab("bound-free"); got != 9 {
+		t.Fatalf("lastTab(bound-free) = %d, want 9", got)
+	}
+}
+
+// TestLockReleaseCompareAndClearSurvivesRelockDuringVerification: the
+// verification round trip is a window in which the same session may move
+// its lock elsewhere. The release must stay a compare-and-clear — the lock
+// that is current when the answer arrives is the one judged, so a re-lock
+// to another tab during the round trip survives it untouched.
+func TestLockReleaseCompareAndClearSurvivesRelockDuringVerification(t *testing.T) {
+	const gone, relocked = 42, 99
+	verifyArrived := make(chan struct{}, 4)
+	releaseVerify := make(chan struct{})
+	re := startRoutingExtension(t, func(req ws.Request) ws.Response {
+		if req.Method == ws.MethodListTabs {
+			verifyArrived <- struct{}{}
+			<-releaseVerify // hold the answer until the test has re-locked
+			return listTabsAnswer(listAbsent)
+		}
+		return ws.Response{Status: "error", Code: "UNKNOWN", Error: "No tab with id: 42."}
+	})
+	s := newTestServer()
+	re.connect(t, s)
+	consumeConnectUnlock(t, re.frames)
+
+	ctx := leaseSessionCtx(s, "relock")
+	lockSessionTab(t, s, ctx, gone)
+	s.setLastTab("relock", 7)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		contentAsText(t, s, ctx, nil) // routed to 42 → UNKNOWN → verification
+	}()
+	select {
+	case <-verifyArrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no verification list_tabs arrived within 5s")
+	}
+	// The session re-locks to another tab while the verifier is waiting.
+	lockSessionTab(t, s, ctx, relocked)
+	close(releaseVerify)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the verified call did not return within 5s")
+	}
+
+	if got := s.lockedTab("relock"); got != relocked {
+		t.Errorf("lockedTab(relock) = %d after re-locking to %d during the verification, want %d (compare-and-clear must spare the new lock)", got, relocked, relocked)
+	}
+	if got := s.lastTab("relock"); got != 7 {
+		t.Errorf("lastTab(relock) = %d, want 7", got)
+	}
+	got := wireTrace(drainAll(t, re.frames, 150*time.Millisecond))
+	if want := []string{"get_content:42", "list_tabs:0"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("wire = %v, want %v", got, want)
+	}
+}
+
+// TestLockReleaseIsConfinedToTheCallingSession: the release touches the
+// calling session's entry only — not another session locked on the SAME
+// tab, not the shared "" entry of session-less callers (also locked on it),
+// and not their last tabs.
+func TestLockReleaseIsConfinedToTheCallingSession(t *testing.T) {
+	const gone = 42
+	re := startRoutingExtension(t, func(req ws.Request) ws.Response {
+		if req.TabID == gone && req.Method != ws.MethodListTabs {
+			return ws.Response{Status: "error", Code: "UNKNOWN", Error: "No tab with id: 42."}
+		}
+		if req.Method == ws.MethodListTabs {
+			return listTabsAnswer(listAbsent)
+		}
+		return ws.Response{Status: "success", Data: map[string]any{"echo_tab_id": float64(req.TabID)}}
+	})
+	s := newTestServer()
+	re.connect(t, s)
+	consumeConnectUnlock(t, re.frames)
+
+	ctxA := leaseSessionCtx(s, "same-A")
+	ctxB := leaseSessionCtx(s, "same-B")
+	ctxNone := context.Background()
+	for _, c := range []struct {
+		ctx  context.Context
+		sess string
+	}{{ctxA, "same-A"}, {ctxB, "same-B"}, {ctxNone, ""}} {
+		lockSessionTab(t, s, c.ctx, gone)
+		s.setLastTab(c.sess, 7)
+	}
+
+	contentAsText(t, s, ctxA, nil) // A's call finds the tab gone
+
+	if got := s.lockedTab("same-A"); got != 0 {
+		t.Errorf("lockedTab(same-A) = %d, want 0 (the calling session is released)", got)
+	}
+	if got := s.lockedTab("same-B"); got != gone {
+		t.Errorf("lockedTab(same-B) = %d, want %d (another session's lock on the same tab is untouched)", got, gone)
+	}
+	if got := s.lockedTab(""); got != gone {
+		t.Errorf("lockedTab(\"\") = %d, want %d (the session-less entry is untouched)", got, gone)
+	}
+	for _, sess := range []string{"same-A", "same-B", ""} {
+		if got := s.lastTab(sess); got != 7 {
+			t.Errorf("lastTab(%q) = %d, want 7", sess, got)
+		}
+	}
+}
+
+// TestTablessUnlockNeverTouchesSessionState runs the connect hook's very
+// command — unlock_tab with tabID 0 — against an extension that answers it
+// with a definite tab-gone verdict, with locks standing in three sessions.
+// The hook uses context.Background() and tabID 0, so it must neither read
+// nor write any session's entry: no lock is released, no entry is created.
+// (The hook itself is async; this pins its body synchronously, and
+// consumeConnectUnlock pins the frame the real hook sends to that shape.)
+func TestTablessUnlockNeverTouchesSessionState(t *testing.T) {
+	re := startRoutingExtension(t, func(req ws.Request) ws.Response {
+		return ws.Response{Status: "error", Code: ws.ErrCodeTabNotFound, Error: "No tab"}
+	})
+	s := newTestServer()
+	re.connect(t, s)
+	consumeConnectUnlock(t, re.frames)
+	drainAll(t, re.frames, 50*time.Millisecond)
+
+	s.setLockedTab("", 42)
+	s.setLastTab("", 7)
+	s.setLockedTab("hook-A", 42)
+	s.setLockedTab("hook-B", 9)
+
+	resp, err := s.sendCmd(context.Background(), ws.MethodUnlockTab, nil, 0) // the hook's body
+	if err != nil {
+		t.Fatalf("hook body: %v", err)
+	}
+	if resp == nil || resp.Status != "error" || resp.Code != ws.ErrCodeTabNotFound {
+		t.Fatalf("hook body response = %+v, want the stub's TAB_NOT_FOUND error", resp)
+	}
+
+	for sess, want := range map[string]int{"": 42, "hook-A": 42, "hook-B": 9} {
+		if got := s.lockedTab(sess); got != want {
+			t.Errorf("lockedTab(%q) = %d after the tab-less unlock, want %d", sess, got, want)
+		}
+	}
+	if got := s.lastTab(""); got != 7 {
+		t.Errorf("lastTab(\"\") = %d, want 7", got)
+	}
+	s.mu.Lock()
+	n := len(s.tabStates)
+	s.mu.Unlock()
+	if n != 3 {
+		t.Errorf("len(tabStates) = %d after the tab-less unlock, want 3 (no entry created)", n)
+	}
+	got := wireTrace(drainAll(t, re.frames, 100*time.Millisecond))
+	if want := []string{"unlock_tab:0"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("wire = %v, want %v", got, want)
+	}
+
+	// With no extension at all the same command is simply a failed send:
+	// nothing panics, nothing is released, no entry is created.
+	sOff := newTestServer() // never connected
+	sOff.setLockedTab("hook-A", 42)
+	if _, err := sOff.sendCmd(context.Background(), ws.MethodUnlockTab, nil, 0); err == nil {
+		t.Errorf("hook body without an extension returned no error, want the not-connected error")
+	}
+	if got := sOff.lockedTab("hook-A"); got != 42 {
+		t.Errorf("lockedTab(hook-A) = %d after a failed tab-less unlock, want 42", got)
+	}
+	sOff.mu.Lock()
+	n = len(sOff.tabStates)
+	sOff.mu.Unlock()
+	if n != 1 {
+		t.Errorf("len(tabStates) = %d, want 1 (the seeded lock only)", n)
 	}
 }
 
@@ -692,20 +1115,7 @@ func (le *legacyLockExtension) countSeen() (unlocks, lockCmds int, locked float6
 // connect dials the legacy-lock extension and registers it with s's hub.
 func (le *legacyLockExtension) connect(t *testing.T, s *Server) {
 	t.Helper()
-	conn, _, err := wslib.Dial(context.Background(), "ws"+strings.TrimPrefix(le.srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("dial the legacy-lock extension: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
-	ws.NewClient(context.Background(), conn, s.hub)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !s.IsExtensionConnected() {
-		if time.Now().After(deadline) {
-			t.Fatal("the hub never registered the legacy-lock extension")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	dialExtension(t, le.srv.URL, s)
 }
 
 // TestConnectHookClearsLegacyExtensionLock pins the one remaining lock-class
@@ -811,15 +1221,17 @@ func TestRegisterClientWithoutHookSendsNothing(t *testing.T) {
 	}
 }
 
-// TestConcurrentGoneTabReleasesOnlyItsOwnSessionLock is the -race companion:
-// two sessions work concurrently on the same server, one locked to a tab the
-// stub reports as gone, one locked to a live tab. The race detector proves
-// no data race; the end state proves only the dead tab's session lost its
-// lock.
+// TestConcurrentGoneTabReleasesOnlyItsOwnSessionLock is the -race companion
+// on the verification path: two sessions work concurrently on the same
+// server, one locked to a tab the stub reports gone the way the real
+// extension does (UNKNOWN plus a list that no longer contains it), one
+// locked to a live tab. The race detector proves no data race around the
+// list_tabs round trip; the end state proves only the dead tab's session
+// lost its lock.
 func TestConcurrentGoneTabReleasesOnlyItsOwnSessionLock(t *testing.T) {
 	re := startRoutingExtension(t, func(req ws.Request) ws.Response {
-		if req.TabID == 42 {
-			return ws.Response{Status: "error", Code: ws.ErrCodeTabNotFound, Error: "Tab 42 not found"}
+		if req.TabID == 42 && req.Method != ws.MethodListTabs {
+			return ws.Response{Status: "error", Code: "UNKNOWN", Error: "No tab with id: 42."}
 		}
 		if req.Method == ws.MethodListTabs {
 			return ws.Response{Status: "success", Data: []any{
