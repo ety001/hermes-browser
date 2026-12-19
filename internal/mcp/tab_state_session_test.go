@@ -810,7 +810,9 @@ func TestReadsNeverCreateTabStateEntries(t *testing.T) {
 		if got := s.lastTab(key); got != 0 {
 			t.Fatalf("lastTab(%q) = %d for a session that never wrote, want 0", key, got)
 		}
-		s.withTabState(key, func(locked, last int) (int, int) { return locked, last })
+		boundedCall(t, "withTabState identity read", func() {
+			s.withTabState(key, func(locked, last int) (int, int) { return locked, last })
+		})
 		for _, args := range []map[string]any{{"tab_id": float64(0)}, {"tab_id": float64(9)}, nil} {
 			_, _ = s.getActiveTabID(ctx, args)
 		}
@@ -831,7 +833,9 @@ func TestReadsNeverCreateTabStateEntries(t *testing.T) {
 	}
 	_ = s.lockedTab("gone")
 	_ = s.lastTab("gone")
-	s.withTabState("gone", func(locked, last int) (int, int) { return locked, last })
+	boundedCall(t, "withTabState identity read after delete", func() {
+		s.withTabState("gone", func(locked, last int) (int, int) { return locked, last })
+	})
 	_, _ = s.getActiveTabID(ctx, map[string]any{"tab_id": float64(1)})
 	_, _ = s.getActiveTabID(ctx, nil)
 	if got := len(s.tabStates); got != 0 {
@@ -842,19 +846,25 @@ func TestReadsNeverCreateTabStateEntries(t *testing.T) {
 // TestWithTabStateRunsFnUnderLock pins the contract the compound decisions
 // rely on: fn executes while s.mu is held — a check-then-assign cannot
 // interleave with another handler's — and the mutex is released again. The
-// TryLock calls are the observation itself (the only legitimate use of
-// TryLock: asserting that a callback does, and the caller afterwards does
-// not, hold the mutex).
+// TryLock calls are the observation itself (asserting that a callback does,
+// and the caller afterwards does not, hold the mutex); a TryLock that
+// succeeds takes the mutex, so it is released at once — otherwise the
+// implementation under test would deadlock after fn instead of failing.
 func TestWithTabStateRunsFnUnderLock(t *testing.T) {
 	s := newTestServer()
 	s.setLastTab("held", 7)
 
 	var heldInside bool
 	var seenLocked, seenLast int
-	s.withTabState("held", func(locked, last int) (int, int) {
-		heldInside = !s.mu.TryLock()
-		seenLocked, seenLast = locked, last
-		return 42, last
+	boundedCall(t, "withTabState probe", func() {
+		s.withTabState("held", func(locked, last int) (int, int) {
+			heldInside = !s.mu.TryLock()
+			if !heldInside {
+				s.mu.Unlock()
+			}
+			seenLocked, seenLast = locked, last
+			return 42, last
+		})
 	})
 	if seenLocked != 0 || seenLast != 7 {
 		t.Errorf("fn saw (locked, last) = (%d, %d), want (0, 7)", seenLocked, seenLast)
@@ -876,13 +886,16 @@ func TestWithTabStateRunsFnUnderLock(t *testing.T) {
 // — setLockedTab keeps the remembered last tab, setLastTab keeps the lock.
 func TestTabStateAccessorsKeepTheOtherField(t *testing.T) {
 	s := newTestServer()
-	s.setLastTab("both", 9)
-	s.setLockedTab("both", 4)
-	if locked, last := s.lockedTab("both"), s.lastTab("both"); locked != 4 || last != 9 {
+	boundedCall(t, "setLastTab(9)", func() { s.setLastTab("both", 9) })
+	boundedCall(t, "setLockedTab(4)", func() { s.setLockedTab("both", 4) })
+	var locked, last int
+	boundedCall(t, "read both", func() { locked, last = s.lockedTab("both"), s.lastTab("both") })
+	if locked != 4 || last != 9 {
 		t.Errorf("after setLastTab(9) + setLockedTab(4): (locked, last) = (%d, %d), want (4, 9)", locked, last)
 	}
-	s.setLastTab("both", 10)
-	if locked, last := s.lockedTab("both"), s.lastTab("both"); locked != 4 || last != 10 {
+	boundedCall(t, "setLastTab(10)", func() { s.setLastTab("both", 10) })
+	boundedCall(t, "read both again", func() { locked, last = s.lockedTab("both"), s.lastTab("both") })
+	if locked != 4 || last != 10 {
 		t.Errorf("after setLastTab(10) under a lock: (locked, last) = (%d, %d), want (4, 10)", locked, last)
 	}
 }
