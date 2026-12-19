@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"io"
 	"sync"
 	"time"
 
@@ -28,6 +29,13 @@ type Server struct {
 	// never disagree with the Manager. time.Now in production; tests swap it
 	// for a frozen clock before the server is used (freezeLeaseClock).
 	now func() time.Time
+
+	// leaseLogW receives the [input_lease] verdict lines of the P2-4
+	// enforcement hook (lease_enforce.go, §3.6). nil means os.Stderr —
+	// production logs there; tests inject a buffer to assert the lines.
+	// It is touched only on a non-holder verdict in advisory / strict:
+	// mode=off and a holding caller never reach the log.
+	leaseLogW io.Writer
 
 	// mu guards the per-session tab-tracking state below. MCP handlers run
 	// concurrently (one goroutine per tool call) and share the map, so
@@ -243,6 +251,10 @@ func (s *Server) storeTabState(sess string, locked, last int) {
 // hub.SendCommand verbatim — no wrapping, rewriting, logging or error
 // handling of its own — so every handler keeps its exact behavior, and later
 // phases find every send in one place (P2-4 will add the lease hook).
+// phases find every send in one place. (The P2-4 input-lease hook does
+// NOT sit here: it is called at the four foreground-changing handlers
+// in lease_enforce.go.)
+//
 //
 // P2-3 adds the one piece of behavior the funnel exists for: when a command
 // that was routed to a specific tab (tabID > 0; tab_id-less commands route

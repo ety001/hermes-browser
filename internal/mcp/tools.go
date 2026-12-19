@@ -13,7 +13,7 @@ import (
 // Tool definitions -----------------------------------------------------------
 
 var navigateTool = mcplib.NewTool("navigate",
-	mcplib.WithDescription("Navigate to a URL and wait for the page to load"),
+	mcplib.WithDescription("Navigate to a URL and wait for the page to load. When input_lease.mode is advisory or strict, this tool checks the input lease first — only when no tab lock is active (a locked navigate stays inside the locked tab)."),
 	mcplib.WithString("url",
 		mcplib.Description("The URL to navigate to"),
 		mcplib.Required(),
@@ -168,7 +168,7 @@ var listTabsTool = mcplib.NewTool("list_tabs",
 )
 
 var switchTabTool = mcplib.NewTool("switch_tab",
-	mcplib.WithDescription("Switch to a specific browser tab"),
+	mcplib.WithDescription("Switch to a specific browser tab. When input_lease.mode is advisory or strict, this tool checks the input lease first."),
 	mcplib.WithNumber("tab_id",
 		mcplib.Description("Tab ID to switch to"),
 		mcplib.Required(),
@@ -176,14 +176,14 @@ var switchTabTool = mcplib.NewTool("switch_tab",
 )
 
 var closeTabTool = mcplib.NewTool("close_tab",
-	mcplib.WithDescription("Close a specific browser tab"),
+	mcplib.WithDescription("Close a specific browser tab. When input_lease.mode is advisory or strict, this tool checks the input lease first — only when the target tab is the currently visible one."),
 	mcplib.WithNumber("tab_id",
 		mcplib.Description("Tab ID to close (omit to close current tab)"),
 	),
 )
 
 var newTabTool = mcplib.NewTool("new_tab",
-	mcplib.WithDescription("Open a new browser tab"),
+	mcplib.WithDescription("Open a new browser tab. When input_lease.mode is advisory or strict, this tool checks the input lease first."),
 	mcplib.WithString("url",
 		mcplib.Description("URL to open in the new tab (optional)"),
 	),
@@ -267,16 +267,27 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 		return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (locked tab %d)\nTitle: %s", urlStr, locked, title)), nil
 	}
 
+	// Input-lease hook (P2-4, docs/PLAN-INPUT-LEASE.md §3.6): ONLY the
+	// unlocked branch passes it — it always activates a new tab, so it is a
+	// foreground change (§2.3). The locked branch above is a background
+	// channel (loads inside this session's locked tab) and never sees the
+	// hook; a rejected call returns before the new_tab command below, so
+	// nothing goes on the wire.
+	leaseWarn, leaseErr := s.checkFrontendLease(ctx, "navigate")
+	if leaseErr != nil {
+		return mcplib.NewToolResultText(leaseErr.Error()), nil
+	}
+
 	resp, err := s.sendCmd(ctx, "new_tab", params, 0)
 	if err != nil {
 		if isNoExtensionError(err) {
-			return mcplib.NewToolResultText("Error: Chrome Extension is not connected. Please check if the Hermes Browser extension is running."), nil
+			return s.appendLeaseWarning(mcplib.NewToolResultText("Error: Chrome Extension is not connected. Please check if the Hermes Browser extension is running."), leaseWarn), nil
 		}
-		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), leaseWarn), nil
 	}
 
 	if resp.Status == "error" {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), leaseWarn), nil
 	}
 
 	data, _ := resp.Data.(map[string]any)
@@ -285,9 +296,9 @@ func (s *Server) handleNavigate(ctx context.Context, req mcplib.CallToolRequest)
 	tabID, _ := data["tab_id"].(float64)
 	if tabID > 0 {
 		s.setLastTab(sessionID(ctx), int(tabID)) // remember for this session's subsequent ops
-		return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (new tab %d)\nTitle: %s", urlStr, int(tabID), title)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s (new tab %d)\nTitle: %s", urlStr, int(tabID), title)), leaseWarn), nil
 	}
-	return mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s\nTitle: %s", urlStr, title)), nil
+	return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Navigated to %s\nTitle: %s", urlStr, title)), leaseWarn), nil
 }
 
 func (s *Server) handleScreenshot(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
@@ -690,17 +701,26 @@ func (s *Server) handleSwitchTab(ctx context.Context, req mcplib.CallToolRequest
 		return mcplib.NewToolResultError("tab_id is required"), nil
 	}
 
+	// Input-lease hook (P2-4, docs/PLAN-INPUT-LEASE.md §3.6): switching the
+	// visible tab is a foreground change. The hook runs after the cheap
+	// argument validation above and before the first cable command, so a
+	// rejected call puts nothing on the wire.
+	leaseWarn, leaseErr := s.checkFrontendLease(ctx, "switch_tab")
+	if leaseErr != nil {
+		return mcplib.NewToolResultText(leaseErr.Error()), nil
+	}
+
 	params := map[string]any{}
 	resp, err := s.sendCmd(ctx, "switch_tab", params, int(tabID))
 	if err != nil {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), leaseWarn), nil
 	}
 
 	if resp.Status == "error" {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), leaseWarn), nil
 	}
 
-	return mcplib.NewToolResultText(fmt.Sprintf("Switched to tab %d\nData: %v", int(tabID), resp.Data)), nil
+	return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Switched to tab %d\nData: %v", int(tabID), resp.Data)), leaseWarn), nil
 }
 
 func (s *Server) handleCloseTab(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
@@ -712,16 +732,33 @@ func (s *Server) handleCloseTab(ctx context.Context, req mcplib.CallToolRequest)
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
 
+	// Input-lease hook (P2-4, docs/PLAN-INPUT-LEASE.md §3.6): closing the
+	// VISIBLE tab is a foreground change; closing a background tab is a
+	// background channel op and never passes the hook. closeTabNeedsLeaseCheck
+	// decides with one extra list_tabs round trip — made only when the mode
+	// is not off (off adds no wire frame at all) and the caller does not
+	// already hold the lease (a holder passes without the extra round trip,
+	// keeping its close_tab wire byte-identical to off); visibility that
+	// cannot be determined counts as visible.
+	var leaseWarn string
+	if s.closeTabNeedsLeaseCheck(ctx, tabID) {
+		warn, leaseErr := s.checkFrontendLease(ctx, "close_tab")
+		if leaseErr != nil {
+			return mcplib.NewToolResultText(leaseErr.Error()), nil
+		}
+		leaseWarn = warn
+	}
+
 	resp, err := s.sendCmd(ctx, "close_tab", nil, tabID)
 	if err != nil {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), leaseWarn), nil
 	}
 
 	if resp.Status == "error" {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), leaseWarn), nil
 	}
 
-	return mcplib.NewToolResultText(fmt.Sprintf("Closed tab %d", tabID)), nil
+	return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Closed tab %d", tabID)), leaseWarn), nil
 }
 
 // handleLockTab pins this session's subsequent operations to one tab.
@@ -794,6 +831,16 @@ func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (
 			"Error [TAB_LOCKED]: Tab lock is active (tab %d). new_tab is disabled — use navigate to load a URL inside the locked tab, or call unlock_tab first.", locked)), nil
 	}
 
+	// Input-lease hook (P2-4, docs/PLAN-INPUT-LEASE.md §3.6): a new tab
+	// activates itself, so new_tab is a foreground change. The hook runs
+	// only past the tab-lock rejection above (a locked session's new_tab
+	// already returned there and never sees the hook) and before the first
+	// cable command, so a rejected call puts nothing on the wire.
+	leaseWarn, leaseErr := s.checkFrontendLease(ctx, "new_tab")
+	if leaseErr != nil {
+		return mcplib.NewToolResultText(leaseErr.Error()), nil
+	}
+
 	params := map[string]any{}
 	if url, ok := args["url"].(string); ok {
 		params["url"] = url
@@ -801,11 +848,11 @@ func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (
 
 	resp, err := s.sendCmd(ctx, "new_tab", params, 0)
 	if err != nil {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), leaseWarn), nil
 	}
 
 	if resp.Status == "error" {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
+		return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), leaseWarn), nil
 	}
 
 	// Track the new tab so this session's subsequent ops target it
@@ -815,7 +862,7 @@ func (s *Server) handleNewTab(ctx context.Context, req mcplib.CallToolRequest) (
 		}
 	}
 
-	return mcplib.NewToolResultText(fmt.Sprintf("New tab: %v", resp.Data)), nil
+	return s.appendLeaseWarning(mcplib.NewToolResultText(fmt.Sprintf("New tab: %v", resp.Data)), leaseWarn), nil
 }
 
 func (s *Server) handleHover(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
