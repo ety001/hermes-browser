@@ -725,6 +725,13 @@ func (s *Server) handleCloseTab(ctx context.Context, req mcplib.CallToolRequest)
 }
 
 // handleLockTab pins this session's subsequent operations to one tab.
+//
+// P2-3 (docs/PLAN-INPUT-LEASE.md §11.4): the extension is no longer told
+// about the lock. Its own lock_tab command is legacy — the extension-side
+// lock is browser-global, so syncing to it would let one session's lock
+// reroute every other session's commands behind this server's back. The only
+// lock-class command the server still sends is the connect-time legacy-lock
+// cleanup (NewServer's hook), which clears.
 func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	args := req.GetArguments()
 	sess := sessionID(ctx)
@@ -733,42 +740,44 @@ func (s *Server) handleLockTab(ctx context.Context, req mcplib.CallToolRequest) 
 	if tabID, ok := args["tab_id"].(float64); ok && tabID > 0 {
 		id := int(tabID)
 		s.setLockedTab(sess, id)
-		// Sync the extension's local lock state (best-effort).
-		_, _ = s.sendCmd(ctx, "lock_tab", map[string]any{"tab_id": float64(id)}, 0)
 		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", id)), nil
 	}
 
-	// No tab_id: lock the user's currently visible tab (extension resolves it)
-	resp, err := s.sendCmd(ctx, "lock_tab", map[string]any{}, 0)
+	// No tab_id: resolve the user's currently visible tab server-side, from
+	// list_tabs' active entry — no longer via the extension's (legacy)
+	// lock_tab command.
+	id, tab, err := s.activeTabFromExtension(ctx)
 	if err != nil {
 		return mcplib.NewToolResultText(fmt.Sprintf("Error: %v", err)), nil
 	}
-	if resp.Status == "error" {
-		return mcplib.NewToolResultText(fmt.Sprintf("Error [%s]: %s", resp.Code, resp.Error)), nil
+	if id == 0 {
+		// The text the extension's own lock_tab used to answer with when no
+		// tab was visible (background.js: "No active tab found to lock"),
+		// kept now that the server resolves it. A list_tabs response that
+		// is an error status also lands here — there is no usable active
+		// entry, and the fail-safe answer is "no lock".
+		return mcplib.NewToolResultText("Error [NO_TAB]: No active tab found to lock"), nil
 	}
-
-	data, _ := resp.Data.(map[string]any)
-	if id, ok := data["tab_id"].(float64); ok && id > 0 {
-		s.setLockedTab(sess, int(id))
-		title, _ := data["title"].(string)
-		urlStr, _ := data["url"].(string)
-		return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d (%s — %s). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", int(id), title, urlStr)), nil
-	}
-	return mcplib.NewToolResultText("Error: extension did not report a locked tab id"), nil
+	s.setLockedTab(sess, id)
+	title, _ := tab["title"].(string)
+	urlStr, _ := tab["url"].(string)
+	return mcplib.NewToolResultText(fmt.Sprintf("Tab locked: %d (%s — %s). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it.", id, title, urlStr)), nil
 }
 
 // handleUnlockTab releases this session's tab lock.
 func (s *Server) handleUnlockTab(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 	// Read-then-clear must be one critical section: a concurrent lock_tab
 	// between the two writes would otherwise be silently discarded.
+	//
+	// P2-3: the extension is not informed — its lock state is legacy now,
+	// and the only unlock_tab the server still sends is the connect-time
+	// legacy-lock cleanup (NewServer's hook).
 	var previous int
 	s.withTabState(sessionID(ctx), func(locked, last int) (int, int) {
 		previous = locked
 		return 0, last
 	})
 	if previous != 0 {
-		// Inform the extension so its local lock state matches.
-		_, _ = s.sendCmd(ctx, "unlock_tab", map[string]any{}, 0)
 		return mcplib.NewToolResultText(fmt.Sprintf("Tab unlocked (was %d). navigate opens new tabs again.", previous)), nil
 	}
 	return mcplib.NewToolResultText("No tab lock was active."), nil

@@ -52,13 +52,26 @@ import (
 // navigate / new_tab handler needs to record a session's last tab — and
 // lock_tab responses report the tab they locked (the requested one, else
 // the visible tab 55), which is what a lock_tab without tab_id needs. All
-// other methods get the echo map. frames records every request in arrival
-// order; nextID is only touched by the single read loop, so it needs no
-// mutex of its own.
+// other methods get the echo map — unless speakActiveListTabs is set, which
+// switches list_tabs to the protocol-conformant active-entry answer (see
+// startTabbedExtensionWithActiveTab). frames records every request in
+// arrival order; nextID and listTabsCalls are only touched by the single
+// read loop, so they need no mutex of their own.
 type tabbedExtension struct {
 	srv    *httptest.Server
 	frames chan ws.Request
 	nextID float64
+	// speakActiveListTabs, when set, makes list_tabs answer with exactly
+	// one active entry, as the real extension reports: tab 55 on the first
+	// list_tabs call, tab 77 on every later one (the user moved on). The
+	// plain stub's echo answer parses as "no active entry" on purpose —
+	// several tests pin the tab-0 fallback that produces — so the variant
+	// exists for the tab_id-less lock_tab test (P2-3), whose lock resolves
+	// through list_tabs' active entry. The moving id lets that test tell a
+	// session pinned by its lock from a free session that follows the
+	// active tab on the wire.
+	speakActiveListTabs bool
+	listTabsCalls       int
 }
 
 func startTabbedExtension(t *testing.T) *tabbedExtension {
@@ -105,6 +118,18 @@ func startTabbedExtension(t *testing.T) *tabbedExtension {
 					"title":  "Locked",
 					"url":    "https://locked.example/",
 				}
+			} else if req.Method == "list_tabs" && te.speakActiveListTabs {
+				// Exactly one active entry, as the real extension reports;
+				// the id moves 55 → 77 after the first call (see
+				// speakActiveListTabs above).
+				te.listTabsCalls++
+				id, title, url := float64(55), "Locked", "https://locked.example/"
+				if te.listTabsCalls > 1 {
+					id, title, url = float64(77), "Moved on", "https://moved.example/"
+				}
+				answer.Data = []any{map[string]any{
+					"id": id, "active": true, "title": title, "url": url,
+				}}
 			} else {
 				answer.Data = map[string]any{
 					"echo_method": req.Method,
@@ -123,6 +148,20 @@ func startTabbedExtension(t *testing.T) *tabbedExtension {
 	// shut down.
 	t.Cleanup(te.srv.Close)
 	t.Cleanup(cancelRead)
+	return te
+}
+
+// startTabbedExtensionWithActiveTab is startTabbedExtension whose list_tabs
+// answers the protocol-conformant active entry (55, then 77 — see
+// speakActiveListTabs). The tab_id-less lock_tab (P2-3) resolves the visible
+// tab through list_tabs' active entry, so a test of that path needs the stub
+// to speak it; the plain stub answers list_tabs unparseably on purpose and
+// other tests pin the tab-0 fallback that produces. Set before the first
+// connection, so the handler reads it from the first request on.
+func startTabbedExtensionWithActiveTab(t *testing.T) *tabbedExtension {
+	t.Helper()
+	te := startTabbedExtension(t)
+	te.speakActiveListTabs = true
 	return te
 }
 
@@ -173,27 +212,37 @@ func wireSummary(reqs []ws.Request) string {
 }
 
 // connect dials the tabbed extension and registers the connection with s's
-// hub (same shape as the other stubs' connect methods).
+// hub (bounded: see registerBounded in lock_server_side_test.go).
 func (te *tabbedExtension) connect(t *testing.T, s *Server) {
 	t.Helper()
-	conn, _, err := wslib.Dial(context.Background(), "ws"+te.srv.URL[len("http"):], nil)
-	if err != nil {
-		t.Fatalf("dial the tabbed extension: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
-	ws.NewClient(context.Background(), conn, s.hub)
+	dialExtension(t, te.srv.URL, s)
+}
 
+// awaitConnectUnlock consumes the unlock_tab frame the P2-3 connection hook
+// (server.go NewServer) sends exactly once per extension connect
+// (lock_server_side_test.go pins it), so the exact wireSummary assertions
+// below measure only what the handlers themselves put on the wire. Same
+// pattern as fakeExtension/echoExtension.awaitConnectUnlock.
+func (te *tabbedExtension) awaitConnectUnlock(t *testing.T) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for !s.IsExtensionConnected() {
-		if time.Now().After(deadline) {
-			t.Fatal("the hub never registered the tabbed extension")
+	for {
+		select {
+		case req := <-te.frames:
+			if req.Method == "unlock_tab" {
+				return
+			}
+		default:
+			if time.Now().After(deadline) {
+				t.Fatal("the connect hook's unlock_tab frame never arrived")
+			}
+			time.Sleep(2 * time.Millisecond)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }
 
 // wireTabIDs reads frames until it has collected n requests of the given
-// method (skipping other methods, e.g. the best-effort lock_tab syncs) and
+// method (skipping other methods, e.g. the connect hook's unlock_tab) and
 // returns their tab_ids in arrival order.
 func wireTabIDs(t *testing.T, frames <-chan ws.Request, method string, n int) []int {
 	t.Helper()
@@ -681,10 +730,14 @@ func TestSessionLockConstrainsItsOwnNavigateAndNewTab(t *testing.T) {
 	te := startTabbedExtension(t)
 	s := newTestServer()
 	te.connect(t, s)
+	te.awaitConnectUnlock(t) // consume the connect hook's one unlock_tab
 	ctxA, ctxB := leaseSessionCtx(s, "own-A"), leaseSessionCtx(s, "own-B")
 
 	lockSessionTab(t, s, ctxA, 5)
-	drainFrames(te) // the best-effort lock_tab sync to the extension
+	// The lock itself is server-side only (P2-3): nothing reaches the
+	// extension for it. Drain any stragglers so the exact wire summary
+	// below starts from an empty channel.
+	drainFrames(te)
 
 	// A's navigate loads inside A's locked tab: navigate(tab 5) on the
 	// wire, not new_tab — and it does not become a "last tab" of A's.
@@ -746,11 +799,13 @@ func TestSessionLockConstrainsItsOwnNavigateAndNewTab(t *testing.T) {
 	}
 }
 
-// TestLockTabWithoutTabIDIsSessionScoped: a lock_tab that lets the
-// extension resolve the visible tab is recorded in the calling session's
-// entry only — the extension is shared, the lock it produced is not.
+// TestLockTabWithoutTabIDIsSessionScoped: a lock_tab with no tab_id has the
+// server resolve the visible tab from list_tabs' active entry (P2-3; the
+// extension's own lock_tab command is legacy and is not consulted) and
+// records it in the calling session's entry only — the extension is shared,
+// the lock it produced is not.
 func TestLockTabWithoutTabIDIsSessionScoped(t *testing.T) {
-	te := startTabbedExtension(t)
+	te := startTabbedExtensionWithActiveTab(t)
 	s := newTestServer()
 	te.connect(t, s)
 	ctxA, ctxB := leaseSessionCtx(s, "vis-A"), leaseSessionCtx(s, "vis-B")
@@ -761,6 +816,8 @@ func TestLockTabWithoutTabIDIsSessionScoped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lock_tab without tab_id unexpected error: %v", err)
 	}
+	// Title and url come from the active entry the server resolved (the
+	// stub's first list_tabs answer: tab 55).
 	want := "Tab locked: 55 (Locked — https://locked.example/). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it."
 	if got := toolText(t, res); got != want {
 		t.Errorf("lock_tab without tab_id text = %q, want %q", got, want)
@@ -775,14 +832,20 @@ func TestLockTabWithoutTabIDIsSessionScoped(t *testing.T) {
 		t.Errorf(`lockedTab("") = %d after a session's lock_tab, want 0 (not stored under "")`, got)
 	}
 
-	// On the wire only A is confined; B falls through to the active-tab
-	// query, which the stub answers unparseably (tab 0), and B's new_tab
-	// is not refused.
+	// On the wire A is confined to its lock while B is free — but under the
+	// P2-3 protocol B's tab-id-less get_content falls through to the
+	// active-tab query TOO, which this stub answers (the old [55 0] came
+	// from a stub whose list_tabs had no active entry at all). The stub
+	// moves its active entry 55 → 77 after the lock's list_tabs call, so
+	// the free session follows the NEW active tab while the locked session
+	// stays pinned to 55 — the observable difference between confined and
+	// free. A lock that leaked out of A's session ("" or shared) would pin
+	// B's frame to 55 as well and fail here.
 	drainFrames(te)
 	contentAsText(t, s, ctxA, nil)
 	contentAsText(t, s, ctxB, nil)
-	if got := wireTabIDs(t, te.frames, "get_content", 2); !reflect.DeepEqual(got, []int{55, 0}) {
-		t.Errorf("get_content tab ids = %v, want [55 0] (A confined to its lock, B free)", got)
+	if got := wireTabIDs(t, te.frames, "get_content", 2); !reflect.DeepEqual(got, []int{55, 77}) {
+		t.Errorf("get_content tab ids = %v, want [55 77] (A confined to its lock, B free on the current active tab)", got)
 	}
 	if got := newTabAsText(t, s, ctxB, "https://b.example/free"); strings.HasPrefix(got, "Error") {
 		t.Errorf("B's new_tab under A's lock = %q, want it allowed", got)
