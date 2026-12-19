@@ -598,9 +598,10 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 
 ### 11.4 P2 会话隔离与强制
 
-- [ ] **P2-1 统一发送入口 `sendCmd`**
+- [x] **P2-1 统一发送入口 `sendCmd`**
   现状：`tools.go` 有 21 处 `s.hub.SendCommand(`，错误处理分散在 19 处；"收到 `TAB_CLOSED` 时清锁"没有现成落脚点。新增 `s.sendCmd(ctx, method, params, tabID)`（内部调 `hub.SendCommand`），把全部 21 处迁移过去；本任务**只搬运、不改行为**，单独提交、先于本阶段其余改动合并。
   DoD：`grep -c "s\.hub\.SendCommand(" internal/mcp/tools.go` 为 0；`make test` 全绿且对外响应逐字节不变。
+  执行记录（2026-12-19）：22 处（tools.go 21 + server.go `getActiveTabID` 内 1）全部迁至 `s.sendCmd(ctx context.Context, method string, params any, tabID int) (*ws.Response, error)`（internal/mcp/server.go，逐字转调、不包装不改写，调用点除换名与传 ctx 外一行未动）；`getActiveTabID` 无 ctx，按"必要的搬运"补了 `ctx context.Context` 首参并同步其 13 处 handler 调用与 2 处既有测试调用（机械传 `context.Background()`，断言未动）。新增 `internal/mcp/sendcmd_test.go`：characterization 测试（真实 hub + 应答型假扩展，钉住 method/params/tabID 原样上送、响应与错误原样返回、不改写调用方 params）与"无漏网"守护（go/ast 扫非测试代码，`.SendCommand(` 只允许出现在 sendCmd 体内一处）。`make lint`、`make test-race` 全绿。
 - [ ] **P2-2 tab 状态按会话化**
   `lockedTabID` / `lastTabID` 改为 `map[string]int`，key 为 `sessionID(ctx)`；空会话统一用 `""` 作 key（保持旧客户端的全局行为）；`getActiveTabID(ctx, args)` 按会话解析，所有 handler 调用处传入 ctx。
   DoD：单客户端下行为不变；`lastTabID` 不再跨会话（B4 关闭）。
