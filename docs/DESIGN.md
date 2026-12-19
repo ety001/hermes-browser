@@ -38,18 +38,18 @@ Chrome Extension (Manifest V3)
 
 ## 3. Tab 定向与锁定语义（核心业务逻辑）
 
-### 3.1 两处 lock 状态（Go 侧 P2-2 起按会话；扩展侧仍浏览器级全局）
+### 3.1 两处 lock 状态（Go 侧 P2-2 起按会话；扩展侧仍浏览器级全局，P2-3 起为 legacy、仅连接时清理）
 
 | 位置 | 字段 | 谁写 | 生效范围 |
 |------|------|------|---------|
-| Go `internal/mcp/server.go` | 本会话的 lock（`tabStates` map 内该会话项的 `locked`，经 mutex 访问器读写） | lock_tab / unlock_tab handler | 该会话的所有工具调用（getActiveTabID 第一步）；无会话身份的调用方共享 `""` 一项（P2-2） |
-| JS `extension/background.js` | `lockedTabID` | lock_tab / unlock_tab 命令 + tab 关闭自动释放 | 所有经 WS 到达的命令（resolveLockedTab，background.js:304-318）——浏览器级单值，P2-3 停止同步 |
+| Go `internal/mcp/server.go` | 本会话的 lock（`tabStates` map 内该会话项的 `locked`，经 mutex 访问器读写） | lock_tab / unlock_tab handler + sendCmd 的"路由 tab 已不存在"清锁（P2-3） | 该会话的所有工具调用（getActiveTabID 第一步）；无会话身份的调用方共享 `""` 一项（P2-2） |
+| JS `extension/background.js` | `lockedTabID` | （legacy）旧 server 同步的残留 + tab 关闭自动释放；P2-3 起 server 不再同步 lock_tab / unlock_tab，仅在扩展每次连接时经连接钩子发一次 `unlock_tab` 清除遗留锁 | 所有经 WS 到达的命令（resolveLockedTab，background.js:304-318）——浏览器级单值；新部署下正常为 0，只在旧 server 升级残留时短暂非 0 |
 
-lock_tab 会同时写两处（tools.go:728-757）。语义要点：
+P2-3 起 `lock_tab` 只写 Go 侧的会话状态。扩展的 `lock_tab` / `unlock_tab` 命令为 **legacy**：server 不再调用它们（扩展侧锁是浏览器级全局，同步会让一个会话的锁改道其它会话的命令）；唯一例外是扩展每次连接时，server 的连接钩子 best-effort 发一次 `unlock_tab` 清除旧 server 同步过去的遗留锁（否则 `resolveLockedTab` 会把无 tab_id 命令改道到它并以 `TAB_LOCKED` 拒绝 `new_tab`）。语义要点：
 
 - **所有**内容类/导航类命令被 pin 到锁定 tab，即使显式传了别的 tab_id（lock 覆盖，不拒绝）。
-- `new_tab` 在锁定期间被拒（`TAB_LOCKED`）；navigate 在锁定 tab 内加载。
-- 锁定的 tab 被关闭时自动释放锁（background.js:432-439）。
+- `new_tab` 在锁定期间被拒（`TAB_LOCKED`，P2-3 起由 server 在 handler 内拒绝）；navigate 在锁定 tab 内加载。
+- 锁定的 tab 被关闭时：扩展侧自动释放（background.js:432-439）；Go 侧会话锁由 sendCmd 在响应判定路由 tab 已不存在时释放（P2-3，判定码见 server.go `tabGoneOnTheWire`——扩展实际不发计划假设的 `TAB_CLOSED`）。
 - **不加锁时**：工具 schema 未暴露 `tab_id` 参数（除 tab 管理类），所有内容操作落到激活 tab 或本会话的 lastTab（见 §2）。
 
 ### 3.2 后台（非激活）tab 能力矩阵（实测验证）
