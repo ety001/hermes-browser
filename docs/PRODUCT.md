@@ -101,7 +101,7 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 - 被拒的调用不产生任何工具命令（`close_tab` 判定可见性所需的一次 `list_tabs` 除外——目标为 0、持有者与 off 模式下都没有这次往返）；无法判定可见性（扩展未连接、list_tabs 失败、无 active 项）按可见处理。
 - 日志行写到 server 的 stderr，格式 `[input_lease] mode=<m> tool=<t> session=<s> verdict=<v> holder=<h> purpose=<p> expires_in_s=<n>`：字段顺序固定、一条判定一个物理行，值是裸 token 或 JSON 字符串字面量（读法见 docs/OPERATIONS.md §3.7，权威定义见 PLAN-INPUT-LEASE.md §11.4 P2-4 执行记录）。归因注意：`session=` 是 mcp-go 会话 ID，不指名客户端；**纯 CLI 取得的租约对任何 MCP 会话都算非持有者**——混用 MCP 与 CLI 时按 PLAN-INPUT-LEASE.md §3.2 的混合流程（MCP acquire → CLI `lease adopt`）。
-- 44.3 目前运行 `129cc90` 构建（2026-12-19 部署）：该构建没有任何代码读取 `mode`——没有强制、也没有 `[input_lease]` 日志，无论配置写什么；切 advisory / strict 需先换上含钩子的二进制，操作步骤见 docs/OPERATIONS.md §4。
+- 44.3 目前运行 `850f2c9` 构建（2026-12-19 23:54 部署，PLAN 的 P2-7），`mode=advisory`：不持租约的前台调用照常执行、追加警告并留一行 `[input_lease]` 日志；strict 拒绝要等观察期后切换（P2-9），操作步骤见 docs/OPERATIONS.md §4。
 
 | 工具 | 参数 | 成功返回 | 失败返回 |
 |------|------|---------|---------|
@@ -150,7 +150,7 @@ input_lease:
   default_ttl_s: 120            # 未指定 ttl_s 时的租期（秒）
   max_ttl_s: 600                # ttl_s 上限（下限固定 10 秒）
   max_wait_s: 30                # 服务端单次阻塞等待上限（秒，不变量 I7）
-  mode: "off"                   # off | advisory | strict；advisory 警告 + 日志、strict 拒绝（钩子已落地；44.3 当前的 129cc90 构建不含钩子，无强制）
+  mode: "off"                   # off | advisory | strict；advisory 警告 + 日志、strict 拒绝（钩子已落地；44.3 当前为 advisory）
 ```
 
 - `input_lease` 段可整体省略（含升级前的旧配置文件）：文件里没写的字段、以及整个段不存在，都保留默认值，所以升级前的配置文件原样可用。
