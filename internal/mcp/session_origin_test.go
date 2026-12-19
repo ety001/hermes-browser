@@ -1120,6 +1120,16 @@ func TestSessionOriginHostileClientInfoIsOnePhysicalLine(t *testing.T) {
 		{"over the cap", strings.Repeat("n\x00", 60), "1", strings.Repeat("n\x00", 32) + "…", "1", false},
 		{"non-ASCII escaped in the JSON body", "\u00e9\u4e2d", "\u00e9", "\u00e9\u4e2d", "\u00e9", false},
 	}
+	// Raw renderings that must appear verbatim in the line: legitimate
+	// non-ASCII stays readable (only control/format runes are escaped), and
+	// a bidi override comes out as its lower-case \u escape.
+	wantRaw := map[string]string{
+		"non-ASCII escaped in the JSON body":           `client="é中" version="é"`,
+		"RTL override, isolate, zero-width space, LRM": `client="ev\u202eylma\u2066\u200b\u200f"`,
+		"astral format runes":                          `client="a\udb40\udc01b\ud834\udd73c"`,
+		"NUL":                                          `client="a\u0000b"`,
+		"invalid UTF-8":                                `client="bad` + "\ufffd\ufffd" + `utf"`,
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cap := captureOriginStderr(t)
@@ -1151,6 +1161,9 @@ func TestSessionOriginHostileClientInfoIsOnePhysicalLine(t *testing.T) {
 			}
 			if raw != strings.TrimSuffix(raw, "\n")+"\n" || !strings.HasPrefix(raw, "[session_origin] id=mcp-session-hostile ") {
 				t.Errorf("unexpected line shape: %q", raw)
+			}
+			if want, ok := wantRaw[tc.name]; ok && !strings.Contains(raw, want) {
+				t.Errorf("line %q does not contain the raw rendering %q", raw, want)
 			}
 		})
 	}
