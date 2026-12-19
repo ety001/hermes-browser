@@ -464,6 +464,48 @@ func (st *leaseStack) connectExt(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+
+	// P2-3's connect hook fires once per registration, in its own detached
+	// goroutine, and puts exactly one unlock_tab frame on the wire. Wait for
+	// it here so every later frame window in the tests starts after the
+	// connect traffic — no assertion ever has to wonder whether the hook's
+	// frame already landed.
+	st.waitUnlockFrames(t, 1)
+}
+
+// waitUnlockFrames blocks until at least n unlock_tab frames have been
+// recorded since the beginning of the connection history (the connect hook's
+// frames accumulate across reconnects). The hook is detached, so without
+// this wait its frame could land inside an assertion's window.
+func (st *leaseStack) waitUnlockFrames(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := 0
+		for _, f := range st.ext.framesSince(0) {
+			if f.Method == ws.MethodUnlockTab {
+				got++
+			}
+		}
+		if got >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/%d unlock_tab frame(s) arrived (the connect hook never fired?)", got, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// unlockFrameCount returns the total unlock_tab frames recorded so far.
+func (st *leaseStack) unlockFrameCount() int {
+	n := 0
+	for _, f := range st.ext.framesSince(0) {
+		if f.Method == ws.MethodUnlockTab {
+			n++
+		}
+	}
+	return n
 }
 
 // waitExtGone waits until the hub has dropped the extension (after dropConn).
@@ -1569,34 +1611,33 @@ func TestE2ESessionlessToolsCallIsRejectedOnTheWire(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 8: a locked tab that disappears — this base's characterization
+// Scenario 8: a locked tab that disappears, over the P2-3 base
 // ---------------------------------------------------------------------------
 
-// TestE2ELockedTabDisappears drives the locked-tab-closed flow end to end and
-// pins what THIS branch's base (53bbed4 = P2-2 + P2-4, WITHOUT P2-3) does.
+// TestE2ELockedTabDisappears drives the locked-tab-closed flow end to end
+// (P2-3's headline DoD: "锁定 tab 被关闭后该会话下一次操作不再指向失效 tab"):
 //
-// P2-3 (merged to master as b4eced6, NOT part of this base) changes exactly
-// two of the facts asserted below, and the rebase that lands this branch on
-// the integrated tree must flip them:
-//
-//  1. "the next tab-less call still targets the locked tab" — on this base
-//     the server-side per-session lock persists after the tab is gone (the
-//     lock wins getActiveTabID's priority chain, sendCmd is a pure
-//     pass-through). Under P2-3, sendCmd releases the session's lock when the
-//     command's error proves the tab is gone, so the NEXT call falls back to
-//     the active tab instead.
-//  2. "no unlock_tab frame on extension (re)connect" — on this base nothing
-//     is sent on connect. Under P2-3, NewServer's connect hook clears the
-//     extension's legacy global lock with exactly ONE unlock_tab frame per
-//     (re)connect.
-//
-// The base-independent parts (the lock confines the session; the caller sees
-// the extension's TAB_CLOSED error for the vanished tab; the extension keeps
-// answering after a reconnect) hold on both bases and are what the scenario
-// really exercises.
+//   - the session's lock confines it to the tab while the tab exists,
+//   - when the extension makes the tab disappear, the caller still sees THAT
+//     call's error (releaseLockIfTabGone returns the response untouched), and
+//     sendCmd releases the session's lock behind it — TAB_CLOSED is not a
+//     definite verdict (tabGoneOnTheWire), so the release goes through the
+//     verification list_tabs, which is visible on the wire,
+//   - the session's NEXT tab-less call no longer targets the vanished tab:
+//     it falls back to list_tabs' active tab,
+//   - the extension (re)connect hook clears the extension's legacy lock with
+//     exactly ONE unlock_tab frame per (re)connect — two connections, two
+//     frames — and nothing else ever sends lock-class frames again
+//     (lock_tab / unlock_tab tool calls cost zero frames).
 func TestE2ELockedTabDisappears(t *testing.T) {
 	st := newLeaseStack(t, "off")
 	clientA := newMCPSession(t, st, "e2e-gone-A")
+
+	// The connect hook fired for the initial connection (connectExt waited
+	// for it): exactly one unlock_tab so far.
+	if got := st.unlockFrameCount(); got != 1 {
+		t.Fatalf("after the initial connect the wire holds %d unlock_tab frame(s), want exactly 1 (the P2-3 legacy-lock cleanup)", got)
+	}
 
 	res := e2eCall(t, clientA, "lock_tab", map[string]any{"tab_id": float64(22)})
 	if got, want := e2eText(t, res), "Tab locked: 22. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it."; got != want {
@@ -1621,57 +1662,109 @@ func TestE2ELockedTabDisappears(t *testing.T) {
 	if got, want := e2eText(t, res), "Error [TAB_CLOSED]: Tab 22 is gone"; got != want {
 		t.Fatalf("get_content after the tab vanished = %q, want %q (the caller sees this call's error)", got, want)
 	}
-	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 22 {
+	frames := st.ext.framesSince(before)
+	if got := frameTabIDs(frames, "get_content"); len(got) != 1 || got[0] != 22 {
 		t.Fatalf("get_content after the tab vanished hit %v, want [22]", got)
 	}
+	// The failing call triggered the server-side release. TAB_CLOSED is not
+	// one of tabGoneOnTheWire's definite verdicts, so the release verified by
+	// asking the extension for its tab list — one list_tabs round trip right
+	// behind the failing command, before the handler even saw the response.
+	if len(frames) != 2 || frames[0].Method != "get_content" || frames[1].Method != ws.MethodListTabs {
+		t.Fatalf("the vanished-tab call's wire = %s, want get_content tab=22 followed by the release's verification list_tabs", wireMethods(frames))
+	}
 
-	// BASE-DEPENDENT (see the doc comment, fact 1): the NEXT tab-less call on
-	// this base still targets the locked, now-closed tab. Under P2-3 the lock
-	// has been released and this call falls back (list_tabs' active tab 55).
+	// The NEXT tab-less call no longer targets the vanished tab: with the
+	// lock released it falls through to list_tabs' active tab (55).
 	before = st.ext.frameCount()
 	res = e2eCall(t, clientA, "get_content", nil)
-	if got, want := e2eText(t, res), "Error [TAB_CLOSED]: Tab 22 is gone"; got != want {
-		t.Errorf("the next tab-less call = %q, want %q — on base 53bbed4 the server-side lock persists after the tab is gone (P2-3 flips this to a fallback to the active tab)", got, want)
+	if got, want := e2eText(t, res), "e2e content of tab 55"; got != want {
+		t.Errorf("the next tab-less call = %q, want %q — the lock must be released once the tab is gone", got, want)
 	}
-	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 22 {
-		t.Errorf("the next tab-less call hit %v, want [22] on base 53bbed4 (P2-3 flips this to the active-tab fallback)", got)
+	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 55 {
+		t.Errorf("the next tab-less call hit %v, want the active-tab fallback [55]", got)
 	}
 
 	// Extension (re)connect: drop the connection, let the hub unregister it,
-	// dial again. BASE-DEPENDENT (fact 2): on this base NOTHING is sent on
-	// connect; under P2-3 the connect hook sends exactly one unlock_tab.
+	// dial again. The connect hook fires once per registration.
+	unlocksBefore := st.unlockFrameCount()
 	st.ext.dropConn()
 	st.waitExtGone(t)
-	st.connectExt(t)
-	// Give any (unexpected) connect hook a fair chance to fire before the
-	// absence assertion below.
+	st.connectExt(t) // waits for the reconnect hook's unlock_tab
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond) // let a spurious extra frame show itself
 	}
-	// Count unlock_tab frames over the whole reconnect window: none may have
-	// been sent on this base (P2-3 sends exactly one per connect).
-	var unlocks int
-	for _, f := range st.ext.framesSince(0) {
-		if f.Method == ws.MethodUnlockTab {
-			unlocks++
-		}
-	}
-	if unlocks != 0 {
-		t.Errorf("%d unlock_tab frame(s) reached the extension across the reconnect, want 0 on base 53bbed4 (P2-3's connect hook sends exactly one per (re)connect)", unlocks)
+	if got := st.unlockFrameCount(); got != unlocksBefore+1 {
+		t.Errorf("%d unlock_tab frame(s) crossed the reconnect (%d total), want exactly one more (one per (re)connect)", got-unlocksBefore, got)
 	}
 
-	// The reconnected extension serves the session again (still confined to
-	// the server-side lock, still erroring on the vanished tab).
+	// The reconnected extension serves the session again; the lock stays
+	// released, so the call still falls back to the active tab.
 	before = st.ext.frameCount()
 	res = e2eCall(t, clientA, "get_content", nil)
-	if got, want := e2eText(t, res), "Error [TAB_CLOSED]: Tab 22 is gone"; got != want {
-		t.Errorf("get_content after the reconnect = %q, want %q", got, want)
+	if got, want := e2eText(t, res), "e2e content of tab 55"; got != want {
+		t.Errorf("get_content after the reconnect = %q, want %q (still no lock)", got, want)
 	}
-	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 22 {
-		t.Errorf("get_content after the reconnect hit %v, want [22]", got)
+	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 55 {
+		t.Errorf("get_content after the reconnect hit %v, want [55]", got)
 	}
 	if st.ext.connectionCount() < 2 {
 		t.Errorf("the fake extension saw %d connection(s), want >=2 (the reconnect really happened)", st.ext.connectionCount())
+	}
+}
+
+// TestE2ELockToolCallsCostNoWireFrames pins P2-3's other half end to end:
+// lock_tab / unlock_tab no longer tell the extension anything (its lock is
+// legacy), and a tab_id-less lock_tab resolves the visible tab server-side
+// with ONE list_tabs round trip. The texts are unchanged from pre-P2-3.
+func TestE2ELockToolCallsCostNoWireFrames(t *testing.T) {
+	st := newLeaseStack(t, "off")
+	client := newMCPSession(t, st, "e2e-lockwire")
+
+	before := st.ext.frameCount()
+	res := e2eCall(t, client, "lock_tab", map[string]any{"tab_id": float64(31)})
+	if got, want := e2eText(t, res), "Tab locked: 31. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it."; got != want {
+		t.Fatalf("lock_tab text = %q, want %q", got, want)
+	}
+	if frames := st.ext.framesSince(before); len(frames) != 0 {
+		t.Errorf("lock_tab put %s on the wire, want nothing (the extension is not told about locks)", wireMethods(frames))
+	}
+
+	// The lock is fully server-side: it confines the session anyway.
+	before = st.ext.frameCount()
+	if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 31"; got != want {
+		t.Fatalf("get_content under the server-side lock = %q, want %q", got, want)
+	}
+	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 31 {
+		t.Fatalf("get_content hit %v, want [31]", got)
+	}
+
+	// unlock_tab: no wire frame either.
+	before = st.ext.frameCount()
+	res = e2eCall(t, client, "unlock_tab", nil)
+	if got, want := e2eText(t, res), "Tab unlocked (was 31). navigate opens new tabs again."; got != want {
+		t.Fatalf("unlock_tab text = %q, want %q", got, want)
+	}
+	if frames := st.ext.framesSince(before); len(frames) != 0 {
+		t.Errorf("unlock_tab put %s on the wire, want nothing", wireMethods(frames))
+	}
+
+	// A tab_id-less lock_tab resolves the visible tab from ONE list_tabs.
+	before = st.ext.frameCount()
+	res = e2eCall(t, client, "lock_tab", nil)
+	if got, want := e2eText(t, res), "Tab locked: 55 (Visible — https://visible.example/). All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it."; got != want {
+		t.Fatalf("tab-less lock_tab text = %q, want %q", got, want)
+	}
+	frames := st.ext.framesSince(before)
+	if len(frames) != 1 || frames[0].Method != ws.MethodListTabs || frames[0].TabID != 0 {
+		t.Fatalf("tab-less lock_tab wire = %s, want exactly one list_tabs", wireMethods(frames))
+	}
+	before = st.ext.frameCount()
+	if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 55"; got != want {
+		t.Fatalf("get_content under the resolved lock = %q, want %q", got, want)
+	}
+	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 55 {
+		t.Fatalf("get_content hit %v, want [55]", got)
 	}
 }
