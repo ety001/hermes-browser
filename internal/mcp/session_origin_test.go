@@ -61,6 +61,15 @@ package mcp
 //     TestSessionOriginHeaderSetWithoutWritingStillLogs — the two fallbacks
 //     behind the response-header snapshot.
 //   - TestSessionOriginWhitespaceOnlyNameIsLogged — "   " is a name.
+//   - TestSessionOriginNonStringVersionIsLoggedAsEmpty — only the name
+//     must be a JSON string (mcp-go mints the session regardless).
+//   - TestSessionOriginHostileClientInfoIsOnePhysicalLine — forged
+//     [input_lease] line, CR, NUL, invalid UTF-8, ANSI, DEL, bidi
+//     overrides (BMP and astral): one physical line, exact round trip, no
+//     raw control/format rune.
+//   - TestSessionOriginConcurrentLinesAreSerializedByTheMutex — with an
+//     unsynchronised writer, N concurrent lines stay whole (a lost lock is
+//     a data race under -race).
 //
 // The production wiring (inside the auth middleware, on the real transport)
 // is pinned by cmd/server/main_test.go and the e2e layer's origin-log stack.
@@ -77,6 +86,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -450,6 +460,10 @@ func TestSessionOriginSkipsNonInitialize(t *testing.T) {
 		{"name is null", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":null,"version":"1"}}}`},
 		{"name is an object", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":{"nested":"x"}}}}`},
 		{"params is a string", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":"clientInfo"}`},
+		{"initialize followed by trailing garbage", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"x","version":"1"}}} trailing`},
+		{"two concatenated initialize values", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"x","version":"1"}}}{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"clientInfo":{"name":"y","version":"1"}}}`},
+		{"top level is null", http.MethodPost, `null`},
+		{"top level is a string", http.MethodPost, `"initialize"`},
 		{"empty body", http.MethodPost, ``},
 		{"GET", http.MethodGet, ``},
 		{"DELETE", http.MethodDelete, ``},
@@ -1048,5 +1062,139 @@ func TestSessionOriginWhitespaceOnlyNameIsLogged(t *testing.T) {
 	want := `[session_origin] id=mcp-session-blank client="   " version=" " from=192.0.2.10`
 	if lines := cap.originLines(); len(lines) != 1 || lines[0] != want {
 		t.Errorf("logged %q, want exactly %q", cap.String(), want)
+	}
+}
+
+// TestSessionOriginNonStringVersionIsLoggedAsEmpty: only the NAME has to be
+// a JSON string. mcp-go answers an initialize whose version is a number /
+// null / a boolean / an object with a JSON-RPC error yet still mints and
+// registers the session, so the session exists and its line must exist.
+func TestSessionOriginNonStringVersionIsLoggedAsEmpty(t *testing.T) {
+	for _, tc := range []struct{ name, versionJSON string }{
+		{"number", `1`},
+		{"null", `null`},
+		{"boolean", `true`},
+		{"object", `{"nested":"1"}`},
+		{"array", `["1"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cap := captureOriginStderr(t)
+			body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"num-version","version":` + tc.versionJSON + `}}}`
+			_, _ = runOriginThroughStub(t, originPost(t, body, ""), "mcp-session-num-version", "ok", 0, "")
+			want := `[session_origin] id=mcp-session-num-version client=num-version version="" from=192.0.2.10`
+			if lines := cap.originLines(); len(lines) != 1 || lines[0] != want {
+				t.Errorf("version %s: logged %q, want exactly %q", tc.name, cap.String(), want)
+			}
+		})
+	}
+}
+
+// TestSessionOriginHostileClientInfoIsOnePhysicalLine: whatever a client
+// puts into clientInfo — a forged [input_lease] verdict, CR, LF, NUL,
+// invalid UTF-8, ANSI escapes, DEL, bidi overrides and isolates (BMP and
+// astral), line separators, a tab — the output is ONE physical line that
+// parses to exactly the four fields and reads back to the value sent (after
+// the 64-rune cap), no physical line starts with [input_lease], and no
+// control or format rune reaches the stream raw.
+func TestSessionOriginHostileClientInfoIsOnePhysicalLine(t *testing.T) {
+	forged := "\n[input_lease] mode=strict tool=switch_tab verdict=reject"
+	cases := []struct {
+		name        string
+		client      string
+		version     string
+		wantClient  string
+		wantVersion string
+		rawBytes    bool // send client verbatim inside the JSON text (invalid UTF-8 on the wire)
+	}{
+		{"forged second log line", forged, "1", forged, "1", false},
+		{"carriage return", "a\rb", "1", "a\rb", "1", false},
+		{"NUL", "a\x00b", "1", "a\x00b", "1", false},
+		{"invalid UTF-8", "bad\xff\x80utf", "1", "bad\ufffd\ufffdutf", "1", true},
+		{"RTL override, isolate, zero-width space, LRM", "ev\u202Eylma\u2066\u200B\u200F", "1", "ev\u202Eylma\u2066\u200B\u200F", "1", false},
+		{"astral format runes", "a\U000E0001b\U0001D173c", "1", "a\U000E0001b\U0001D173c", "1", false},
+		{"ANSI escape", "\x1b[31mred\x1b[0m", "1", "\x1b[31mred\x1b[0m", "1", false},
+		{"DEL", "a\x7fb", "1", "a\x7fb", "1", false},
+		{"line and paragraph separators", "a\u2028b\u2029c", "1", "a\u2028b\u2029c", "1", false},
+		{"tab and equals", "a	b=c", "1", "a	b=c", "1", false},
+		{"forged verdict in the version", "v", forged, "v", forged, false},
+		{"over the cap", strings.Repeat("n\x00", 60), "1", strings.Repeat("n\x00", 32) + "…", "1", false},
+		{"non-ASCII escaped in the JSON body", "\u00e9\u4e2d", "\u00e9", "\u00e9\u4e2d", "\u00e9", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cap := captureOriginStderr(t)
+			body := originInitBody(tc.client, tc.version)
+			if tc.rawBytes {
+				body = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"` + tc.client + `","version":"1"}}}`
+			}
+			_, res := runOriginThroughStub(t, originPost(t, body, ""), "mcp-session-hostile", "ok", 0, "")
+			if string(res.body) != body {
+				t.Errorf("downstream body differs from the original")
+			}
+			raw := cap.String()
+			if n := strings.Count(raw, "\n"); n != 1 || !strings.HasSuffix(raw, "\n") {
+				t.Fatalf("stderr holds %d newline(s) (%q), want exactly one physical line", n, raw)
+			}
+			for _, phys := range strings.Split(raw, "\n") {
+				if strings.HasPrefix(phys, "[input_lease]") {
+					t.Errorf("a forged second log line reached the stream: %q", phys)
+				}
+			}
+			m := parseOriginTestLine(t, strings.TrimSuffix(raw, "\n"))
+			if m["client"] != tc.wantClient || m["version"] != tc.wantVersion {
+				t.Errorf("decoded client=%q version=%q, want %q / %q", m["client"], m["version"], tc.wantClient, tc.wantVersion)
+			}
+			for i, r := range strings.TrimSuffix(raw, "\n") {
+				if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+					t.Errorf("raw control/format rune %U at byte %d in the line: %q", r, i, raw)
+				}
+			}
+			if raw != strings.TrimSuffix(raw, "\n")+"\n" || !strings.HasPrefix(raw, "[session_origin] id=mcp-session-hostile ") {
+				t.Errorf("unexpected line shape: %q", raw)
+			}
+		})
+	}
+}
+
+// TestSessionOriginConcurrentLinesAreSerializedByTheMutex: with a writer
+// that is NOT synchronised inside (an *os.File serialises its own writes,
+// so the real stderr could never show a lost lock), N concurrent
+// initializes are one clean Write each. Without sessionOriginLogMu the
+// concurrent writes to the buffer are a data race that -race reports and
+// the test binary fails.
+func TestSessionOriginConcurrentLinesAreSerializedByTheMutex(t *testing.T) {
+	captureOriginStderr(t) // the real stderr stays untouched whatever happens
+	var sink bytes.Buffer  // deliberately not synchronised
+	prev := sessionOriginLogWriter
+	sessionOriginLogWriter = func() io.Writer { return &sink }
+	t.Cleanup(func() { sessionOriginLogWriter = prev })
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(server.HeaderKeySessionID, r.Header.Get(server.HeaderKeySessionID))
+		_, _ = w.Write([]byte("ok"))
+	})
+	mw := LogSessionOrigin(next)
+	const n = 64
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := originInitBody(fmt.Sprintf("racy-%02d", i), "1")
+			mw.ServeHTTP(httptest.NewRecorder(), originPost(t, body, fmt.Sprintf("mcp-session-racy-%02d", i)))
+		}(i)
+	}
+	wg.Wait()
+
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSuffix(sink.String(), "\n"), "\n") {
+		m := parseOriginTestLine(t, line)
+		seen[m["id"]] = true
+		if !strings.HasPrefix(m["id"], "mcp-session-racy-") || m["client"] != strings.TrimPrefix(m["id"], "mcp-session-") {
+			t.Errorf("torn or mixed line: %q", line)
+		}
+	}
+	if len(seen) != n {
+		t.Errorf("%d distinct sessions logged, want %d", len(seen), n)
 	}
 }

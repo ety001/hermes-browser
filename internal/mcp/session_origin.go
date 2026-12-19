@@ -20,12 +20,20 @@ package mcp
 //     termination — and every other verb pass through unread: this is not
 //     an access log, and the P2-8 plan explicitly forbids per-request
 //     logging);
-//   - the body is a JSON object whose top-level method is "initialize" with
-//     a clientInfo object that carries a name (tools/call, notifications,
-//     malformed JSON and name-less clientInfos pass through without a line —
-//     a clientInfo without a name attributes nothing, and a client="" row
+//   - the body is ONE JSON object (json.Unmarshal — the parse mcp-go's
+//     handlePost applies, so trailing data after the object is "malformed"
+//     here exactly as it is downstream) whose top-level method is
+//     "initialize" with a clientInfo object whose name is a JSON string
+//     (tools/call, notifications, malformed JSON, a clientInfo that is not
+//     an object and name-less clientInfos pass through without a line — a
+//     clientInfo without a name attributes nothing, and a client="" row
 //     would be un-joinable noise, so "present but name-less" counts as
-//     missing);
+//     missing). Only the NAME has to be a string: a version of any other
+//     JSON type is logged as "" instead of suppressing the line, because
+//     mcp-go answers such an initialize with a JSON-RPC error yet still
+//     mints and registers the session (handlePost sets the header and
+//     registers for every initialize) — that session exists, later
+//     [input_lease] lines can name it, so it must stay joinable;
 //   - a session identity is available: the RESPONSE header's
 //     Mcp-Session-Id first — a new session's ID only exists in the response
 //     (mcp-go generates it per initialize and sets it right before writing
@@ -57,9 +65,14 @@ package mcp
 // and a hostile client must not be able to pad server stderr with huge
 // lines per session, while 64 runes covers every known driver's name — and
 // from is RemoteAddr without its port, capped at sessionOriginMaxAddrBytes
-// bytes when it is not host:port. The whole line is ONE Write under
-// sessionOriginLogMu, so concurrent initializes never interleave — the same
-// discipline as the lease verdicts.
+// bytes when it is not host:port. One addition to the shared renderer
+// (originEscapeFormatChars): the control and format runes encoding/json
+// leaves raw inside a string literal (bidi overrides, zero-width marks,
+// ESC, DEL) are written as \uXXXX escapes — the decoded value is the same,
+// but no invisible rune can visually reorder the line an operator reads in
+// journalctl. The whole line is ONE Write under sessionOriginLogMu, so
+// concurrent initializes never interleave — the same discipline as the
+// lease verdicts.
 //
 // The request body is passed through verbatim: read once (capped at
 // sessionOriginMaxBodyBytes), put back with the consumed bytes prepended to
@@ -74,12 +87,14 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -214,35 +229,57 @@ func readBodyForOrigin(r *http.Request) (body []byte, complete bool) {
 }
 
 // sessionOriginInitProbe is the only shape read out of a request body: the
-// top-level method and params.clientInfo's name/version. ClientInfo is a
-// pointer so an absent clientInfo is distinguishable from an empty one —
-// only its PRESENCE matters, per the skip rule in the type comment.
+// top-level method and params.clientInfo's name/version. Everything below
+// the method is raw so that each field is decoded on its own: only the NAME
+// has to be a JSON string for a line to be written, and a version of the
+// wrong type (mcp-go answers such an initialize with a JSON-RPC error but
+// still mints the session) must not hide a present name.
 type sessionOriginInitProbe struct {
-	Method string `json:"method"`
-	Params struct {
-		ClientInfo *struct {
-			Name    string `json:"name"`
-			Version string `json:"version"`
-		} `json:"clientInfo"`
-	} `json:"params"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
 }
 
 // parseInitializeClientInfo reports whether body is a JSON-RPC request for
-// "initialize" carrying a clientInfo object with a name, and extracts name
-// and version. Anything else — malformed JSON, another method, no clientInfo,
-// a non-object clientInfo, a clientInfo without a name (present but
+// "initialize" carrying a clientInfo object whose name is a JSON string,
+// and extracts name and version. Anything else — malformed JSON, an array,
+// trailing data after the object, another method, no clientInfo, a
+// clientInfo that is not an object, one without a string name (present but
 // name-less attributes nothing) — reports false: no log, request proceeds
-// untouched. The version may be empty; it renders as a quoted "".
+// untouched. The version is "" whenever it is not a JSON string and renders
+// as a quoted "".
 func parseInitializeClientInfo(body []byte) (name, version string, ok bool) {
 	var probe sessionOriginInitProbe
-	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&probe); err != nil {
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return "", "", false // not ONE JSON object: malformed, an array, trailing data
+	}
+	if probe.Method != string(mcplib.MethodInitialize) || len(probe.Params) == 0 {
 		return "", "", false
 	}
-	if probe.Params.ClientInfo == nil || probe.Params.ClientInfo.Name == "" ||
-		probe.Method != string(mcplib.MethodInitialize) {
+	var params struct {
+		ClientInfo json.RawMessage `json:"clientInfo"`
+	}
+	if err := json.Unmarshal(probe.Params, &params); err != nil {
+		return "", "", false // params is not an object
+	}
+	if info := bytes.TrimSpace(params.ClientInfo); len(info) == 0 || info[0] != '{' {
+		return "", "", false // absent, null, or not an object
+	}
+	var info struct {
+		Name    json.RawMessage `json:"name"`
+		Version json.RawMessage `json:"version"`
+	}
+	if err := json.Unmarshal(params.ClientInfo, &info); err != nil {
 		return "", "", false
 	}
-	return probe.Params.ClientInfo.Name, probe.Params.ClientInfo.Version, true
+	// Anything but a JSON string — a number, a boolean, null, a missing key
+	// — leaves its target at "": json.Unmarshal reports the type error
+	// without touching it, and a missing key is an error too.
+	_ = json.Unmarshal(info.Name, &name)
+	_ = json.Unmarshal(info.Version, &version)
+	if name == "" {
+		return "", "", false
+	}
+	return name, version, true
 }
 
 // sessionOriginClientAddr is the client IP for the from= field: RemoteAddr
@@ -256,22 +293,32 @@ func sessionOriginClientAddr(r *http.Request) string {
 	return sessionOriginTruncateBytes(host, sessionOriginMaxAddrBytes)
 }
 
+// sessionOriginLogWriter resolves the writer one line goes to, at call time:
+// os.Stderr in production (the wiring and e2e tests swap os.Stderr for a
+// regular file and read it back). It is a variable so a test can hand the
+// middleware a writer that is NOT synchronised inside and prove under -race
+// that the mutex is what keeps concurrent lines apart — an *os.File
+// serialises its own writes, so with the real stderr a lost lock is
+// invisible.
+var sessionOriginLogWriter = func() io.Writer { return os.Stderr }
+
 // writeSessionOriginLine renders and writes the one [session_origin] line —
-// ONE Write under sessionOriginLogMu. os.Stderr is resolved at call time
-// (the e2e layer swaps it for a regular file to assert the lines). Write
-// errors are ignored: a logging failure must never influence the request.
+// ONE Write under sessionOriginLogMu. Write errors are ignored: a logging
+// failure must never influence the request.
 func writeSessionOriginLine(id, client, version, from string) {
 	line := sessionOriginLogLine(id, client, version, from)
+	w := sessionOriginLogWriter()
 	sessionOriginLogMu.Lock()
 	defer sessionOriginLogMu.Unlock()
-	_, _ = os.Stderr.WriteString(line)
+	_, _ = w.Write([]byte(line))
 }
 
 // sessionOriginLogLine renders one [session_origin] line (format at the top
 // of this file): the prefix and exactly four key=value tokens in a fixed
 // order, every field always present, terminated by a single newline. Values
 // reuse the [input_lease] renderer (leaseLogValue) so both log lines parse
-// with one grammar; the tighter caps are applied before it.
+// with one grammar; the tighter caps are applied before it, and the
+// control/format-rune escaping after it.
 func sessionOriginLogLine(id, client, version, from string) string {
 	fields := []struct{ key, val string }{
 		{"id", sessionOriginTruncateRunes(id, sessionOriginLogMaxFieldRunes)},
@@ -285,10 +332,42 @@ func sessionOriginLogLine(id, client, version, from string) string {
 		b.WriteByte(' ')
 		b.WriteString(f.key)
 		b.WriteByte('=')
-		b.WriteString(leaseLogValue(f.val))
+		b.WriteString(originEscapeFormatChars(leaseLogValue(f.val)))
 	}
 	b.WriteByte('\n')
 	return b.String()
+}
+
+// originEscapeFormatChars rewrites the control and format runes (Unicode Cc
+// and Cf: bidi overrides, zero-width marks, isolates, ESC, DEL, …) that
+// encoding/json leaves RAW inside a JSON string literal into their \uXXXX
+// escapes (a surrogate pair above the BMP). The decoded value is unchanged —
+// the literal still reads back to the same string — but no invisible rune
+// reaches a terminal, so a clientInfo.name cannot visually reorder the
+// line a P2-8 operator reads in journalctl. A bare token is printable ASCII
+// and never contains such runes; an unquoted rendering is returned as is.
+func originEscapeFormatChars(v string) string {
+	if len(v) < 2 || v[0] != '"' || !strings.ContainsFunc(v, originIsFormatRune) {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v) + 8)
+	for _, r := range v {
+		switch {
+		case r > 0xFFFF && originIsFormatRune(r):
+			r -= 0x10000
+			fmt.Fprintf(&b, `\u%04x\u%04x`, 0xD800+(r>>10), 0xDC00+(r&0x3FF))
+		case originIsFormatRune(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func originIsFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r)
 }
 
 // sessionOriginTruncateRunes cuts v to max runes, terminated by "…" — the
