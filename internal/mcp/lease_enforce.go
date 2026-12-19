@@ -283,8 +283,9 @@ func (s *Server) appendLeaseWarning(res *mcplib.CallToolResult, warn string) *mc
 // and a holder passes without it, so a holder's close_tab wire stays
 // byte-identical to off. Visibility that cannot be determined (extension not
 // connected, list_tabs fails or reports an error, no active item — including
-// the hub giving up on a hung extension at its command timeout,
-// max(default_timeout, 60 s) + 10 s) counts as visible: the close itself
+// the hub giving up on a hung extension at its fixed command timeout:
+// default_timeout when it is >= 10 s, else 60 s, plus a 10 s network
+// buffer — 40 s under the default config) counts as visible: the close itself
 // would fail anyway, and whether the hook applies must not depend on the
 // extension being up. The hook itself never waits on the lease; this round
 // trip is the only place a foreground call can block, and only in advisory /
