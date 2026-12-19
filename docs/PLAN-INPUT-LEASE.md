@@ -458,7 +458,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 | P1.5-4 | 改 skill `gemini-brainstorm-443` | P1-11 | 1h |
 | P1.5-5 | 44.3 端到端验证 | P1.5-3、P1.5-4 | 1h |
 | P1.5-6 | 文档：OPERATIONS §4 改写、holder 登记 | P1.5-5 | 0.5h |
-| P2-1 | 统一发送入口 `sendCmd`，迁移全部 21 处调用 | P1.5 完成 | 2h |
+| P2-1 | 统一发送入口 `sendCmd`，迁移全部 22 处调用（tools.go 21 + server.go 1） | P1.5 完成 | 2h |
 | P2-2 | tab 状态按会话化 | P2-1 | 2h |
 | P2-3 | 停止向扩展同步 lock；server 侧清锁；可见 tab 解析 | P2-2 | 1h |
 | P2-4 | 强制钩子与四个调用点（含 `[input_lease]` 日志） | P2-2 | 1.5h |
@@ -601,7 +601,8 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [x] **P2-1 统一发送入口 `sendCmd`**
   现状：`tools.go` 有 21 处 `s.hub.SendCommand(`，错误处理分散在 19 处；"收到 `TAB_CLOSED` 时清锁"没有现成落脚点。新增 `s.sendCmd(ctx, method, params, tabID)`（内部调 `hub.SendCommand`），把全部 21 处迁移过去；本任务**只搬运、不改行为**，单独提交、先于本阶段其余改动合并。
   DoD：`grep -c "s\.hub\.SendCommand(" internal/mcp/tools.go` 为 0；`make test` 全绿且对外响应逐字节不变。
-  执行记录（2026-12-19）：22 处（tools.go 21 + server.go `getActiveTabID` 内 1）全部迁至 `s.sendCmd(ctx context.Context, method string, params any, tabID int) (*ws.Response, error)`（internal/mcp/server.go，逐字转调、不包装不改写，调用点除换名与传 ctx 外一行未动）；`getActiveTabID` 无 ctx，按"必要的搬运"补了 `ctx context.Context` 首参并同步其 13 处 handler 调用与 2 处既有测试调用（机械传 `context.Background()`，断言未动）。新增 `internal/mcp/sendcmd_test.go`：characterization 测试（真实 hub + 应答型假扩展，钉住 method/params/tabID 原样上送、响应与错误原样返回、不改写调用方 params）与"无漏网"守护（go/ast 扫非测试代码，`.SendCommand(` 只允许出现在 sendCmd 体内一处）。`make lint`、`make test-race` 全绿。
+  执行记录（2026-12-19）：22 处（tools.go 21 + server.go `getActiveTabID` 内 1）全部迁至 `s.sendCmd(ctx context.Context, method string, params any, tabID int) (*ws.Response, error)`（internal/mcp/server.go，逐字转调、不包装不改写，调用点除换名与传 ctx 外一行未动）；`getActiveTabID` 无 ctx，按"必要的搬运"补了 `ctx context.Context` 首参并同步其 13 处 handler 调用与 2 处既有测试调用（机械传 `context.Background()`，断言未动）。新增 `internal/mcp/sendcmd_test.go`：characterization 测试（真实 hub + 应答型假扩展，钉住 method/params/tabID 原样上送、线缆帧字节等于调用方原值的 JSON 编码、响应与错误原样返回、不改写调用方 params）与"无漏网"守护（go/ast 扫全仓非测试代码，对 `.SendCommand` 的任何引用——调用、方法值、方法表达式——只允许出现在 sendCmd 体内一处）。`make lint`、`make test-race` 全绿。
+  审计（2026-12-19）：① 行为等价——在分支基点（129cc90）与本分支各建一棵仓库外源码树，同一套脚本驱动全部 19 个 WS 工具（进程内 handler 直调 + 真实 Streamable HTTP 传输；正常值 / 显式 `tab_id=0` / 非法参数 / 扩展未连接与中途断开 / 锁定与未锁定 / nil、已取消、会话 ctx），7799 个用例、9153 次工具调用，工具返回与假扩展线缆上的请求帧逐字节相同（同一棵树跑两遍亦相同；含一次 70s 的 hub 超时路径）。② diff 纯度——`tools.go` 恰为 master 文本加两处机械替换，`server.go` 只多出 `sendCmd` 定义、`getActiveTabID` 的 ctx 首参与 `context` import；22 处 `sendCmd` 与 13 处 `getActiveTabID` 调用传的都是所在 handler 的 `ctx`。③ 变异——丢 tabID、调换 method/params、包装或替换错误、吞错误、拷贝或改写 params、各类直调（同包、别包、方法值别名、方法表达式）均被杀死；既有并发测试在 master 与本分支上同样杀死去锁变异。审计补了线缆字节测试与守护的方法值分支，DESIGN.md §2 同步。
 - [ ] **P2-2 tab 状态按会话化**
   `lockedTabID` / `lastTabID` 改为 `map[string]int`，key 为 `sessionID(ctx)`；空会话统一用 `""` 作 key（保持旧客户端的全局行为）；`getActiveTabID(ctx, args)` 按会话解析，所有 handler 调用处传入 ctx。
   DoD：单客户端下行为不变；`lastTabID` 不再跨会话（B4 关闭）。

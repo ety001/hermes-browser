@@ -28,9 +28,9 @@ Chrome Extension (Manifest V3)
 ## 2. 一次请求的完整链路
 
 1. MCP 客户端 `tools/call` → mcp-go StreamableHTTPServer → 对应 handler goroutine（`internal/mcp/tools.go`）。
-2. handler 通过 `s.getActiveTabID(args)`（internal/mcp/server.go:108-169；优先级链在一个 `withTabState` 临界区内判定）解析目标 tab：
+2. handler 通过 `s.getActiveTabID(ctx, args)`（internal/mcp/server.go；优先级链在一个 `withTabState` 临界区内判定）解析目标 tab：
    优先级 **`s.lockedTabID` > 显式 `tab_id` 参数 > `s.lastTabID` > 激活 tab**（末级通过 list_tabs 查询 active）。
-3. `hub.SendCommand(method, params, tabID)`：生成 uuid、注册 response channel、经 WS 发出、阻塞等待（超时 = max(default_timeout,10s)+10s）。
+3. `s.sendCmd(ctx, method, params, tabID)`（internal/mcp/server.go）：server 发往扩展的每条命令都走这个唯一入口，它逐字转调、不包装、不改写（P2-1）；`ctx` 目前只占位，会话清锁（P2-3）与租约钩子（P2-4）后续挂在这里。`hub.SendCommand(method, params, tabID)`：生成 uuid、注册 response channel、经 WS 发出、阻塞等待（超时 = `default_timeout` ≥ 10s 时为 default_timeout+10s，否则为 60s+10s）。
 4. 扩展 `handleMessage`（background.js:292）异步分发 → resolveLockedTab 强制 lock 校验 → 执行 → 按 uuid 回送响应。
 5. Hub.HandleResponse 按 uuid 投递到等待的 channel。
 
