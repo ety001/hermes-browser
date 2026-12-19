@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -408,6 +409,10 @@ type leaseStack struct {
 	ts      *httptest.Server
 	cfg     *config.Config
 	cfgPath string // config file for the CLI (token + bind)
+	// addr is the listener's host:port — the server's bind address, which
+	// survives a restart() unchanged — and baseURL the client-facing URL.
+	addr    string
+	baseURL string
 
 	// handler is the instance currently serving /mcp. restart() swaps it
 	// (with hub and srv) for a fresh one behind the same listener; the
@@ -459,13 +464,16 @@ func newLeaseStackWithConfig(t *testing.T, cfg *config.Config) *leaseStack {
 	// the production wiring (mcp.NewStreamableHTTPHandler).
 	st.boot()
 
-	mux := http.NewServeMux()
-	mux.Handle("/mcp", st.recording(auth.HTTPMiddleware(st, e2eToken)))
-	st.ts = httptest.NewServer(mux)
-	t.Cleanup(st.ts.Close)
+	st.ts = httptest.NewServer(st.routes())
+	// One cleanup for "the listener of the moment": restart() swaps st.ts, and
+	// the clients registered after this point must close (their terminating
+	// DELETE) before the listener goes away.
+	t.Cleanup(func() { st.ts.Close() })
 	t.Cleanup(func() { _ = st.handler.Load().Shutdown(context.Background()) })
 
-	host, port, err := splitHostPort(st.ts.Listener.Addr().String())
+	st.addr = st.ts.Listener.Addr().String()
+	st.baseURL = st.ts.URL
+	host, port, err := splitHostPort(st.addr)
 	if err != nil {
 		t.Fatalf("test server address: %v", err)
 	}
@@ -474,6 +482,15 @@ func newLeaseStackWithConfig(t *testing.T, cfg *config.Config) *leaseStack {
 	st.ext = startE2EExt(t)
 	st.connectExt(t)
 	return st
+}
+
+// routes is the /mcp mount in front of the listener: the recording
+// middleware (the test's observer — it outlives a restart), the production
+// auth middleware, and the instance currently serving.
+func (st *leaseStack) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", st.recording(auth.HTTPMiddleware(st, e2eToken)))
+	return mux
 }
 
 // boot builds a fresh instance (hub + MCP server with its own lease Manager
@@ -489,18 +506,47 @@ func (st *leaseStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	st.handler.Load().ServeHTTP(w, r)
 }
 
-// restart models a server process restart at the same bind address: the
-// extension connection drops, the whole instance behind the listener — hub,
-// MCP server, its lease Manager, the HTTP handler — is replaced by a fresh
-// one, and the (same) extension reconnects to it. Client URLs and the CLI's
-// config file stay valid, exactly as for a real restart; only the transport
-// connection reset is not reproduced (that is the client's concern, not the
-// lease's).
+// restart models a server process restart at the same bind address, in the
+// order a real one happens in:
+//
+//	STOP   the extension connection drops, the listener closes — every open
+//	       HTTP connection to the instance is reset, exactly as when the
+//	       process's socket goes away — and the old instance's sessions are
+//	       terminated and its sweeper stopped. Nothing of it serves anymore;
+//	       its lease Manager, tab state and hub go out of scope with it.
+//	START  a brand-new instance (hub, MCP server with an empty lease
+//	       Manager, production HTTP handler) comes up on a NEW listener bound
+//	       to the SAME address, and the extension reconnects to it.
+//
+// Client URLs and the CLI's config file stay valid, as for a real restart;
+// the test asserts the address really is the same. A client that held an
+// idle keep-alive connection to the old listener has to get past the reset
+// on its next call, which is the client's transport's business, not the
+// lease's.
 func (st *leaseStack) restart(t *testing.T) {
 	t.Helper()
+	oldHandler := st.handler.Load()
+	oldServer := st.ts
+
+	// STOP.
 	st.ext.dropConn()
 	st.waitExtGone(t)
-	_ = st.handler.Load().Shutdown(context.Background()) // stops the old instance's session sweeper
+	oldServer.Close()
+	_ = oldHandler.Shutdown(context.Background())
+
+	// START on the same address.
+	ln, err := net.Listen("tcp", st.addr)
+	if err != nil {
+		t.Fatalf("the restarted server could not bind its old address %s: %v", st.addr, err)
+	}
+	fresh := httptest.NewUnstartedServer(st.routes())
+	fresh.Listener = ln
+	fresh.Start()
+	st.ts = fresh // the stack's one listener cleanup closes this one
+	if got := st.ts.URL; got != st.baseURL {
+		t.Fatalf("the restarted server serves at %q, want the pre-restart URL %q", got, st.baseURL)
+	}
+
 	st.boot()
 	st.connectExt(t)
 }
@@ -643,6 +689,11 @@ func (st *leaseStack) onlySessionOf(t *testing.T, tool, what string) string {
 // itself rather than a slow test.
 func (st *leaseStack) connectExt(t *testing.T) {
 	t.Helper()
+	// This connection's hook frame is the (so far + 1)-th unlock_tab on the
+	// wire: every earlier connection's hook frame has already landed (its
+	// connectExt waited for it), so waiting for one more is exactly waiting
+	// for THIS registration's hook.
+	unlocksSoFar := st.unlockFrameCount()
 	conn, _, err := wslib.Dial(context.Background(), "ws"+strings.TrimPrefix(st.ext.srv.URL, "http"), nil)
 	if err != nil {
 		t.Fatalf("dial the fake extension: %v", err)
@@ -672,7 +723,7 @@ func (st *leaseStack) connectExt(t *testing.T) {
 	// it here so every later frame window in the tests starts after the
 	// connect traffic — no assertion ever has to wonder whether the hook's
 	// frame already landed.
-	st.waitUnlockFrames(t, 1)
+	st.waitUnlockFrames(t, unlocksSoFar+1)
 }
 
 // waitUnlockFrames blocks until at least n unlock_tab frames have been
@@ -740,11 +791,64 @@ func (b *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	return b.base.RoundTrip(r)
 }
 
-// newMCPSession opens one real mcp-go client session: Start → Initialize.
-// Each call yields its own Mcp-Session-Id (asserted by the callers).
+// dialCounter counts the connections one client's transport dials. A call
+// served over the client's idle keep-alive connection dials none; a call
+// whose connection went away — because the listener it was attached to was
+// closed, i.e. the server really stopped — must dial a new one (the
+// transport retries the request on it). It is how I5 tells a real stop from
+// a handler swap under a live socket.
+type dialCounter struct{ dials atomic.Int64 }
+
+func (d *dialCounter) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.dials.Add(1)
+	var nd net.Dialer
+	return nd.DialContext(ctx, network, addr)
+}
+
+// newMCPSession opens one real mcp-go client session against the stack's
+// URL. Each call yields its own Mcp-Session-Id (asserted by the callers).
 func newMCPSession(t *testing.T, st *leaseStack, name string) *mcpclient.Client {
 	t.Helper()
-	c, err := mcpclient.NewStreamableHttpClient(st.ts.URL+"/mcp",
+	_, c := st.newObservedSession(t, name)
+	return c
+}
+
+// newObservedSession is newMCPSession for a client whose connection dials
+// the test wants to count (restart, I5).
+func (st *leaseStack) newObservedSession(t *testing.T, name string) (*dialCounter, *mcpclient.Client) {
+	t.Helper()
+	// baseURL, not st.ts.URL: a client must keep talking to the address it
+	// was built with, also across a restart() (which rebinds that address).
+	d := &dialCounter{}
+	c := newMCPSessionAt(t, st.baseURL+"/mcp", name, d)
+	return d, c
+}
+
+// newMCPSessionAt opens one real mcp-go client session — Start →
+// Initialize — against an arbitrary /mcp URL (the stack's, or a stand-in
+// server's), authenticated with the e2e token. dials, when non-nil, counts
+// the connections the client's transport dials.
+func newMCPSessionAt(t *testing.T, url, name string, dials *dialCounter) *mcpclient.Client {
+	t.Helper()
+	c, err := dialMCPSession(t, url, name, dials)
+	if err != nil {
+		t.Fatalf("open an MCP session with %s at %s: %v", name, url, err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// dialMCPSession is newMCPSessionAt without the fatality: it drives a real
+// mcp-go client through Start → Initialize and reports the client together
+// with Initialize's error, so a test can assert on a session that must FAIL
+// to come up (I3's unreachable server).
+func dialMCPSession(t *testing.T, url, name string, dials *dialCounter) (*mcpclient.Client, error) {
+	t.Helper()
+	tr := &http.Transport{ResponseHeaderTimeout: 90 * time.Second}
+	if dials != nil {
+		tr.DialContext = dials.dial
+	}
+	c, err := mcpclient.NewStreamableHttpClient(url,
 		transport.WithHTTPBasicClient(&http.Client{
 			// No client-wide timeout: it would also cut a standing GET
 			// stream. ResponseHeaderTimeout bounds every request whose
@@ -752,41 +856,49 @@ func newMCPSession(t *testing.T, st *leaseStack, name string) *mcpclient.Client 
 			// capped by max_wait_s).
 			Transport: &bearerRoundTripper{
 				token: e2eToken,
-				base:  &http.Transport{ResponseHeaderTimeout: 90 * time.Second},
+				base:  tr,
 			},
 		}),
 	)
 	if err != nil {
-		t.Fatalf("client %s: %v", name, err)
+		return nil, err
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	if err := c.Start(ctx); err != nil {
-		t.Fatalf("start %s: %v", name, err)
+		_ = c.Close()
+		return nil, err
 	}
 	initReq := mcplib.InitializeRequest{}
 	initReq.Params.ClientInfo = mcplib.Implementation{Name: name, Version: "0"}
 	if _, err := c.Initialize(ctx, initReq); err != nil {
-		c.Close()
-		t.Fatalf("initialize %s: %v", name, err)
+		_ = c.Close()
+		return nil, err
 	}
-	t.Cleanup(func() { _ = c.Close() })
-	return c
+	return c, nil
 }
 
 // e2eCall invokes one tool through the real client and returns the raw
 // result. ctx is bounded so a regression can only slow the test, not hang it.
 func e2eCall(t *testing.T, c *mcpclient.Client, name string, args map[string]any) *mcplib.CallToolResult {
 	t.Helper()
+	res, err := e2eTry(t, c, name, args)
+	if err != nil {
+		t.Fatalf("tools/call %s: %v", name, err)
+	}
+	return res
+}
+
+// e2eTry is e2eCall for a call whose ERROR is the point (I3: what the
+// client gets from an old binary).
+func e2eTry(t *testing.T, c *mcpclient.Client, name string, args map[string]any) (*mcplib.CallToolResult, error) {
+	t.Helper()
 	req := mcplib.CallToolRequest{}
 	req.Params.Name = name
 	req.Params.Arguments = args
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	res, err := c.CallTool(ctx, req)
-	if err != nil {
-		t.Fatalf("tools/call %s: %v", name, err)
-	}
-	return res
+	return c.CallTool(ctx, req)
 }
 
 // e2eText joins a result's text entries — the string a client reads.

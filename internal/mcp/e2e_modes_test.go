@@ -381,6 +381,13 @@ func TestE2EAdvisoryWarnsOnEveryForegroundTool(t *testing.T) {
 				}
 				wantLine.session = st.onlySessionOf(t, f.tool, f.name)
 				assertLeaseLogLine(t, 0, lines[0], wantLine)
+				// The warned caller and the holder were two real sessions.
+				st.assertDistinctSessions(t, f.tool, 1)
+				if identity == "other-holds" {
+					if ids := st.sessionIDsOf("input_lease_acquire"); len(ids) != 1 || ids[""] || ids[wantLine.session] {
+						t.Fatalf("the holder's acquire rode on sessions %v while the warned caller's %s rode on %q: holder and caller must be different sessions", ids, f.tool, wantLine.session)
+					}
+				}
 				logC.stop()
 			})
 		}
@@ -485,6 +492,13 @@ func TestE2ELockAndLastTabAreSessionScoped(t *testing.T) {
 			t.Errorf("A's get_content after B navigated = %q, want %q (A's lock is A's own)", got, want)
 		}
 		assertWire(t, "A get_content", st.ext.framesSince(before), "get_content tab=55")
+		// The lock and the navigate that moved the active tab came from two
+		// real sessions.
+		lockSession := st.onlySessionOf(t, "lock_tab", "A's tab-less lock_tab")
+		navSession := st.onlySessionOf(t, "navigate", "B's navigate")
+		if lockSession == navSession {
+			t.Fatalf("A's tab-less lock_tab and B's navigate rode on the same session %q", lockSession)
+		}
 	})
 
 	t.Run("new_tab's last tab is session-scoped", func(t *testing.T) {
@@ -516,9 +530,16 @@ func TestE2ELockAndLastTabAreSessionScoped(t *testing.T) {
 }
 
 // TestE2ECLILeaseEdges covers, over the real transport, the CLI faces the
-// mixed and pure flows did not reach: exec while ANOTHER holder holds the
-// lease (75, the command does not run), release by a non-owner (refused,
-// lease intact), and exec's renewal WHILE the command runs (§3.3).
+// mixed and pure flows did not reach:
+//
+//   - exec while ANOTHER holder holds the lease: exit 75, the server's
+//     LEASE_HELD text verbatim, the command does not run, no token file;
+//   - release by a non-owner — by a stale token FILE and by an explicit
+//     wrong --lease-id: refused (exit 1), the lease is intact, and a stale
+//     file is dropped (it could never work again);
+//   - exec on a stale token file: the dead token is forgotten (file gone),
+//     exec then tries to acquire, is held off (75) and runs nothing;
+//   - exec's renewal WHILE the command runs (§3.3).
 func TestE2ECLILeaseEdges(t *testing.T) {
 	e2eHome(t)
 
@@ -548,6 +569,12 @@ func TestE2ECLILeaseEdges(t *testing.T) {
 		if stt["held"] != true || stt["holder"] != "owner-exec" || stt["owner_is_caller"] != false {
 			t.Errorf("status after the bystander's exec = %v, want still held by owner-exec", stt)
 		}
+		// Two CLI invocations, two acquire attempts: two sessions of their
+		// own, neither of them the probe's.
+		probeSession := st.onlySessionOf(t, "input_lease_status", "the probe's status")
+		if ids := st.sessionIDsOf("input_lease_acquire"); len(ids) != 2 || ids[""] || ids[probeSession] {
+			t.Errorf("the acquires rode on sessions %v, want two CLI sessions distinct from the probe's %q", ids, probeSession)
+		}
 		if res = st.runCLI(t, "release", "--holder", "owner-exec"); res.code != 0 {
 			t.Fatalf("CLI release = exit %d, stderr %q", res.code, res.stderr)
 		}
@@ -556,22 +583,105 @@ func TestE2ECLILeaseEdges(t *testing.T) {
 	t.Run("release by a non-owner", func(t *testing.T) {
 		st := newLeaseStack(t, "strict")
 		owner := newMCPSession(t, st, "e2e-cli-edges-owner")
-		e2eJSON(t, e2eCall(t, owner, "input_lease_acquire", map[string]any{"holder": "owner-rel", "purpose": "p"}))
-		res := st.runCLI(t, "release", "--holder", "ghost-rel", "--lease-id", "0123456789abcdef0123456789abcdef")
+
+		// A lease ghost once held BY TOKEN: an MCP session registered it
+		// under ghost's name, the CLI adopted the lease_id (ghost's token
+		// file exists), and the session then released it — the file is
+		// stale from here on.
+		acq := e2eJSON(t, e2eCall(t, owner, "input_lease_acquire",
+			map[string]any{"holder": "ghost-rel", "purpose": "handover"}))
+		ghostToken, _ := acq["lease_id"].(string)
+		if ghostToken == "" {
+			t.Fatalf("acquire returned no lease_id: %v", acq)
+		}
+		res := st.runCLI(t, "adopt", "--holder", "ghost-rel", "--lease-id", ghostToken)
+		if res.code != 0 {
+			t.Fatalf("CLI adopt = exit %d, stderr %q", res.code, res.stderr)
+		}
+		adoptSession := st.onlySessionOf(t, "input_lease_status", "ghost's adopt")
+		if raw, err := os.ReadFile(tokenFileFor(t, "ghost-rel")); err != nil || string(raw) != ghostToken {
+			t.Fatalf("ghost's token file after adopt = %q (err %v), want the adopted lease_id", raw, err)
+		}
+		e2eJSON(t, e2eCall(t, owner, "input_lease_release", nil))
+
+		// Someone else holds the lease now.
+		e2eJSON(t, e2eCall(t, owner, "input_lease_acquire",
+			map[string]any{"holder": "owner-rel", "purpose": "p"}))
+		ownerSession := st.onlySessionOf(t, "input_lease_acquire", "the owner's acquires")
+
+		// ghost's release by its stale FILE: refused, nothing on stdout, and
+		// the stale file is dropped — a token that cannot ever work again
+		// only delays the next acquire.
+		res = st.runCLI(t, "release", "--holder", "ghost-rel")
 		if want := "Error [LEASE_NOT_OWNER]: lease is held by owner-rel\n"; res.code != 1 || res.stderr != want {
-			t.Errorf("release by a non-owner = exit %d, stderr %q, want exit 1 and %q", res.code, res.stderr, want)
+			t.Errorf("release by a non-owner (stale token file) = exit %d, stderr %q, want exit 1 and %q", res.code, res.stderr, want)
 		}
 		if res.stdout != "" {
 			t.Errorf("release by a non-owner printed %q, want nothing", res.stdout)
 		}
 		if tokenFileExists(t, tokenFileFor(t, "ghost-rel")) {
-			t.Error("a refused release wrote a token file")
+			t.Error("a refused release left the stale token file behind — the next exec would renew a corpse")
 		}
+
+		// And by an explicit wrong --lease-id: refused the same way; no
+		// token file appears under the name.
+		res = st.runCLI(t, "release", "--holder", "ghost-rel", "--lease-id", "0123456789abcdef0123456789abcdef")
+		if want := "Error [LEASE_NOT_OWNER]: lease is held by owner-rel\n"; res.code != 1 || res.stderr != want {
+			t.Errorf("release with a wrong --lease-id = exit %d, stderr %q, want exit 1 and %q", res.code, res.stderr, want)
+		}
+		if res.stdout != "" || tokenFileExists(t, tokenFileFor(t, "ghost-rel")) {
+			t.Errorf("release with a wrong --lease-id: stdout %q, token file present %v; want neither", res.stdout, tokenFileExists(t, tokenFileFor(t, "ghost-rel")))
+		}
+
+		// The owner's lease is untouched by both refusals.
 		stt := e2eJSON(t, e2eCall(t, owner, "input_lease_status", nil))
 		if stt["held"] != true || stt["holder"] != "owner-rel" || stt["owner_is_caller"] != true {
-			t.Errorf("status after the refused release = %v, want still held by owner-rel for its session", stt)
+			t.Errorf("status after the refused releases = %v, want still held by owner-rel for its session", stt)
 		}
 		e2eCall(t, owner, "input_lease_release", nil)
+
+		// Identities: every CLI invocation was its own session — the adopt's,
+		// and one per refused release — distinct from the owner's.
+		if adoptSession == ownerSession {
+			t.Fatalf("the CLI's adopt and the owner's acquires rode on the same session %q", ownerSession)
+		}
+		if ids := st.sessionIDsOf("input_lease_release"); len(ids) != 3 || ids[""] || !ids[ownerSession] || ids[adoptSession] {
+			t.Errorf("input_lease_release rode on sessions %v, want the owner's %q plus two CLI sessions of their own", ids, ownerSession)
+		}
+	})
+
+	t.Run("exec forgets a stale token, then is held off", func(t *testing.T) {
+		st := newLeaseStack(t, "strict")
+		owner := newMCPSession(t, st, "e2e-cli-edges-stale-owner")
+		acq := e2eJSON(t, e2eCall(t, owner, "input_lease_acquire",
+			map[string]any{"holder": "ghost-exec", "purpose": "handover"}))
+		ghostToken, _ := acq["lease_id"].(string)
+		if ghostToken == "" {
+			t.Fatalf("acquire returned no lease_id: %v", acq)
+		}
+		if res := st.runCLI(t, "adopt", "--holder", "ghost-exec", "--lease-id", ghostToken); res.code != 0 {
+			t.Fatalf("CLI adopt = exit %d, stderr %q", res.code, res.stderr)
+		}
+		e2eJSON(t, e2eCall(t, owner, "input_lease_release", nil))
+		// Another holder is in ghost's way.
+		e2eJSON(t, e2eCall(t, owner, "input_lease_acquire",
+			map[string]any{"holder": "owner-stale", "purpose": "p"}))
+
+		res := st.runCLI(t, "exec", "--holder", "ghost-exec", "--", "sh", "-c", "echo E2E_GHOST_EXEC_RAN")
+		if res.code != 75 || res.stdout != "" {
+			t.Errorf("exec on a stale token while another holder holds the lease = exit %d, stdout %q; want exit 75 and nothing run (stderr %q)", res.code, res.stdout, res.stderr)
+		}
+		holder, purpose, _ := e2eHeldFields(t, "exec's stderr", strings.TrimSuffix(res.stderr, "\n"), "Error")
+		if holder != "owner-stale" || purpose != "p" {
+			t.Errorf("exec's stderr names holder=%q purpose=%q, want owner-stale / p", holder, purpose)
+		}
+		if tokenFileExists(t, tokenFileFor(t, "ghost-exec")) {
+			t.Error("exec kept the stale token file: the dead lease_id must be forgotten")
+		}
+		probe := newMCPSession(t, st, "e2e-cli-edges-stale-probe")
+		if stt := e2eJSON(t, e2eCall(t, probe, "input_lease_status", nil)); stt["held"] != true || stt["holder"] != "owner-stale" {
+			t.Errorf("status after the stale-token exec = %v, want still held by owner-stale", stt)
+		}
 	})
 
 	t.Run("exec renews while the command runs", func(t *testing.T) {
