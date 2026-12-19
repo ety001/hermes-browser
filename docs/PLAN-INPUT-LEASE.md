@@ -17,7 +17,7 @@
 | AWS SSO 续期 `sso-443-authorize.py`（tai-worker cron，token 临期触发，单次 ≤15 分钟） | crossdesk MCP 桌面级动作（激活窗口/粘贴/hotkey/坐标点击）+ hermes-browser `execute_js` 读页面 | 写序列期间**独占**前台 |
 | Gemini 头脑风暴（skill `gemini-brainstorm-443`） | hermes-browser MCP 读 + ssh xdotool 真实输入 | 写序列期间**独占**前台；轮询读不需要 |
 
-现状只有"pgrep 探测"约定（OPERATIONS.md §4），无超时、无排队、无持有者登记，靠 agent 自觉。实测已发生过：auth 切走可见 tab 后，另一方的点击落到 AWS 页面上。
+立项时（2026-12-18）只有"pgrep 探测"约定（当时的 OPERATIONS.md §4；2026-12-19 已随 P1.5-6 改写为租约流程），无超时、无排队、无持有者登记，靠 agent 自觉。实测已发生过：auth 切走可见 tab 后，另一方的点击落到 AWS 页面上。
 
 ### 0.2 结论（本计划要落实的）
 
@@ -279,7 +279,7 @@ CLI 的降级判定发生在**每一次 `input_lease_*` 调用**上，而不只�
 - 验收：
   - 模拟占用：CLI `acquire --holder test-blocker` 后运行 auth 驱动的租约段（dry 路径），日志显示每 30 秒重试一次、累计 180 秒后通知退出；释放后正常取得。
   - Gemini 流程：占用期间读操作全部正常，写操作得到 75 并轮询；释放后写成功。
-  - 下一次真实续期窗口后查 `~/.hermes/logs/sso-443-authorize-*.log` 确认 acquire/renew/release 三条记录齐全。
+  - 下一次真实续期窗口后查 `~/.hermes/logs/sso-443-authorize.log` 确认 acquire/renew/release 三条记录齐全。
 
 ### P2 会话隔离与强制（B2 + B12，顺带关闭 B4）
 
@@ -337,7 +337,15 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 
 ### 5.3 新驱动清单
 
-任何新增的 44.3 自动化，若产生 OS 级输入或前台变更类工具调用，必须在本节登记其 `holder` 名与持有窗口。
+任何新增的 44.3 自动化，若产生 OS 级输入或前台变更类工具调用，必须在本节登记其 `holder` 名与持有窗口，并按 §5.1 / §5.2 的接入规范走租约。
+
+| holder | 驱动 | 类型 | 持有窗口 | 接入于 |
+|--------|------|------|---------|--------|
+| `aws-sso-auth` | `sso-443-authorize.py`（tai-worker 的 `~/.local/bin/sso-443-authorize.py` 是指向实机工作树的符号链接，源码在 `ety001/myconfigs` 仓库的 `aws-sso-helper/`；由 `sso-watch.sh` 每 30 分钟巡检触发） | MCP 会话型（§5.1） | 整个授权流程：只需确认时约 1 分钟、完整登录 4–7 分钟、最长 15 分钟（状态机 deadline 900 秒）；`ttl_s=300`、每 100 秒续租；被占时最多等 180 秒后放弃本次；被回收（SIGTERM）时释放并以 143 退出 | P1.5-3 / P1.5-3b（2026-12-19，`ety001/myconfigs` master `d0ab9c9`） |
+| `gemini-brainstorm` | skill `gemini-brainstorm-443`（`~/.hermes/skills/devops/`） | Shell 型（§5.2） | 每个写序列几秒到两分钟；点完发送立即释放，轮询期间不持有 | P1.5-4（2026-12-19，skill v0.2.1） |
+| `test-blocker` | 人工验证用的占位 holder（`lease acquire --holder test-blocker`），用完必须释放 | — | 仅验证期间 | P1.5-5（2026-12-19） |
+
+运维侧的对应说明见 docs/OPERATIONS.md §4。
 
 ## 6. 测试计划
 
@@ -453,8 +461,9 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 | P1-10 | 文档同步 | P1-9 | 1.5h |
 | P1-11 | 合并、发布、部署 44.3 与冒烟 | P1-10 | 0.5h |
 | P1.5-1 | 核实 #2：hb 客户端会话生命周期（**已完成**：会话绑定可用） | — | 已完成 |
-| P1.5-2 | 核实 #1：sso-watch 续期提前量（**已完成**：反应式续期，无提前量） | — | 已完成 |
+| P1.5-2 | 核实 #1：sso-watch 续期提前量（**已完成**：阈值已改为过期前 50 分钟触发） | — | 已完成 |
 | P1.5-3 | 改 `sso-443-authorize.py` | P1-11 | 1h |
+| P1.5-3b | 驱动被终止时的收尾（P1.5-5(c) 派生，见 §11.3） | P1.5-3 | 已完成 |
 | P1.5-4 | 改 skill `gemini-brainstorm-443` | P1-11 | 1h |
 | P1.5-5 | 44.3 端到端验证 | P1.5-3、P1.5-4 | 1h |
 | P1.5-6 | 文档：OPERATIONS §4 改写、holder 登记 | P1.5-5 | 0.5h |
@@ -572,9 +581,10 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   执行记录（2026-12-19）：PRODUCT.md 工具清单 23（新增四个 `input_lease_*` 的参数 / 返回 / 错误表）、§4 补 `input_lease` 段（默认值、校验错误文本、`HB_INPUT_LEASE_*`）、配置路径两级报错规则，并新增 §5 lease CLI 参考（子命令、退出码 0/75/1、token 文件位置与权限、降级行为、`release --force` 语义）；DESIGN.md 新增 §4.3 前台租约（状态机、两种鉴权、`StatusFor` 同临界区、拒绝集合、与 lock 正交、`mode` 三取值与默认 off）、§4.2 表加租约行、错误码表加 `LEASE_HELD` / `LEASE_NOT_OWNER`、ADR 加 D9–D12；OPERATIONS.md §3.7/3.8/3.9（租约错误排障、CLI 退出码与降级行、配置路径报错与 systemd 影响）、§4 加 `lease status` 提示与"lease CLI 的使用（44.3）"小节、§5.1 收 B11（PLAN P1-1～P1-9）、§5.2 的 B12 注明核心已落地、§5.3 例外 server 本地工具；README.md 工具数量 23 + lease CLI 入口 + 四工具表 + 两个错误码；DEPLOY.md 的"MCP Tools (15)"过期引用改为 (23)（原指向的锚点早已失效）。每条事实到代码或真实二进制输出核对（工具参数/错误文本/默认值/环境变量/退出码/降级 WARN 与原因行/token 文件权限均实测）。
   留给后续任务（本任务未做，见 §8）：OPERATIONS §4 的 pgrep 约定改写为租约流程与 PLAN §5.3（新驱动清单）的 holder 登记 → P1.5-6；PRODUCT `mode` 语义（advisory / strict）、`LEASE_REQUIRED` 与 `[input_lease]` 日志排障 → P2-6（当前 server 无任何 `[input_lease]` 日志输出，文档如实注明）；44.3 部署与冒烟 → P1-11。
   审计记录（2026-12-19）：diff 新增 / 修改的事实性陈述逐条列成清单核对，共 75 条——工具数量（`registerTools` 里 23 处 `AddTool`）与四个工具的参数名 / 必填 / JSON 类型（`tools/list` 实测）、返回字段与空闲时的取值、错误文本（逐字对照 `internal/lease/lease.go`、`internal/mcp/lease_tools.go` 与真实二进制输出）；配置字段与 `DefaultConfig()`（120 / 600 / 30 / `off`）、五条校验错误文本、四个 `HB_INPUT_LEASE_*` 与"非整数静默忽略"；配置路径三级与三条错误文本（不存在 / 悬空符号链接 → `config file not found`，目录 / FIFO → `config path is not a regular file`，无权限等 → `checking config file …`；server 前缀 `Failed to load config: ` 退出 1，CLI 前缀 `lease: ` 退出 1）；CLI 六种 `-c` 写法、五个子命令与全部 flag、退出码（0 / 1 / 75 / 7 / 143 / 127 实测）、token 文件（目录 0700、文件 0600、32 字符）、降级行（对不含租约工具的旧二进制与不可达端口各实测一遍，WARN 与两种原因行逐字一致）、`release --force` 三条分支、续租间隔、`StatusFor` 同临界区、`mode` 只在 `internal/config` 被读取（全仓库非测试代码没有 `[input_lease]` 日志与 `LEASE_REQUIRED`，未启用 `WithStateful`）、`DefaultSessionIdleTTL` = 24h；文档间的锚点与节号引用全部有效；§8 P1 列的 5 个 ✓ 逐项属实，`LEASE_REQUIRED` / strict / `[input_lease]` 日志与 OPERATIONS §4 的 pgrep 约定仍标为未做。修正 9 处与行为不符或易误导的表述：① `LEASE_HELD` 与退出 75 被写成"非阻塞被拒"——实测 `wait_s` / `--wait` 等满仍被占同样返回 `LEASE_HELD`、退出 75（`acquire --wait 2` 约 2 秒后 75），README / DESIGN §5 / OPERATIONS §3.7、§3.8 一并改准；② OPERATIONS §4 的 `lease status` 提示写"P1 起即可用"——44.3 在 P1-11 之前跑的仍是 P0-7 部署的 `74f8851` 构建，本机以该版本源码构建实测：`-c <配置> lease status` 不查询租约，而是按同一份配置再启动一个 server（端口被占 → `bind: address already in use`）并一直等信号，ssh 挂住；在跑的 service 不受影响。已补前提与告警；③ PRODUCT 的 `release` 行漏了 `LEASE_NOT_OWNER` 也退出 1，且"清掉 token 文件"只对来自文件的 token 成立（显式 `--lease-id` 不动文件，实测）；④ 补两条容易踩的行为：CLI 对同名 holder 再次 `acquire` 得 75（不是续租），同一 MCP 会话重复 `input_lease_acquire` 保持原 `lease_id` 与登记信息；⑤ PRODUCT §4 两条重复的"缺省保留默认值"合并为一条；⑥ DESIGN D9 的"跨会话前台驱动"改回事实来源（§0.3）的说法"crossdesk 侧驱动"；⑦ OPERATIONS §5.3 的"本文件工具清单"指向 OPERATIONS.md 里并不存在的清单，改为 docs/PRODUCT.md；⑧ B14 行的"只增不减"是服务端回收落地之前的状态，已注明现状，并在 OPERATIONS §5.1 补一行 B14 指针（调查记录留在其 §5.2，`internal/mcp/server.go` 与 `cmd/server/main.go` 的注释指向那里）；⑨ P1-11 的预期输出由 `held=false` 改为实际的 `held: false`。B11 由 OPERATIONS §5.2 移入 §5.1，与任务原文"§5.2 的 B11 标记已落地"的差别以此为准。PRODUCT / PLAN §3.4 / README 的 YAML 示例与文档里的命令全部在隔离环境（临时 HOME、回环空闲端口、假 token、`timeout` 看门狗）下由真实二进制跑通，真实家目录未出现 `~/.hermes-browser`；`make lint && make test-race`（go1.27.3）通过。CI：原 head 9df2994 通过；审计新增的提交未 push，合并前以其 head 的 CI 为准。
-- [ ] **P1-11 合并、发布、部署与冒烟**
+- [x] **P1-11 合并、发布、部署与冒烟**
   PR 合并 → `make build` → 替换 44.3 的二进制（备份旧文件）→ `ssh crossdesk 'systemctl restart hermes-browser'`。在 44.3 上验证：`/health` OK；`tools/list` 为 23；`/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-browser/configs/deploy.yaml lease status` 输出 `held: false`（加 `--json` 为 `{"held":false,…}`；这一条同时证明 CLI 找得到配置和 token）；现有 Gemini 头脑风暴跑一轮，`mode=off` 下与之前无差异。
   DoD：以上四项在 44.3 上实测通过。
+  执行记录（2026-12-19，编排者直接执行）：部署 master `129cc90` 的构建，sha256 `7dfee56b…` 与本地一致；旧文件备份为 `hermes-browser.bak-20261219-0712`。先传到 `.new`，再停服务 → 换文件 → 启动，停机约 2 秒，`/health` 第 2 秒即 `extension_connected: true`；`tools/list` 23 个（含四个租约工具）；CLI `lease status` 退出 0、输出 `held: false`；44.3 上没有生成 `/root/.hermes-browser`。部署前自动核对：本机没有进行中的 AWS 续期驱动或头脑风暴进程，且距巡检下次运行 3 分钟以上（巡检是每 30 分钟的间隔任务，时刻不固定）。冒烟两项：① 07:17 的真实 AWS SSO 续期在新二进制上跑完整条链路并成功（关残留 tab → 用户名 → 密码 → 通行密钥 → 授权确认）；② Gemini 头脑风暴一轮（BS-001，约 15 分钟，无一步重试），全程 `lease status` 为 `held: false`，server 日志无 error / panic。
 
 ### 11.3 P1.5 驱动接入
 
@@ -582,18 +592,28 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   结论：`hb_client_from_config()` 只 initialize 一次，`McpHttp` 之后复用 `Mcp-Session-Id`。走会话绑定，不需要 `lease_id`。已回填 §5.1。
 - [x] **P1.5-2 核实 #1：续期提前量**（评审时已完成）
   结论：`sso-watch.sh` 原为反应式（距过期不足 2 分钟或已过期才触发；30 分钟一检，25 分钟防抖）。用户已决定并实施：阈值改为距过期 50 分钟即触发（§3.5），错过一次租约后旧 token 仍撑到下一轮。
-- [ ] **P1.5-3 改 `sso-443-authorize.py`**
+- [x] **P1.5-3 改 `sso-443-authorize.py`**
   按 §5.1：`hb` 为 `None` 时跳过租约并记 WARN；在 `close_stale_aws_tabs()` 之前循环 `acquire`（`holder=aws-sso-auth`，`ttl_s=300`，每次 `wait_s=30`，最多 6 次）；仍未取得 → 通知 + exit 1；主循环（L742）顶部每轮 `renew`，得到 `LEASE_NOT_OWNER` → 重取一次，失败 → 中止并通知；`finally`（L1127）best-effort `release`。对 `-32602`（对端是旧 server）按降级处理。
   DoD：`python3 -m py_compile` 通过；失败路径均会走到 release；单次 `hb_tool` 调用不超过 45 秒。
-- [ ] **P1.5-4 改 skill `gemini-brainstorm-443`**
+  执行记录（2026-12-19）：脚本不在本仓库，而在 `ety001/myconfigs` 仓库的 `aws-sso-helper/`（tai-worker 的 `~/.local/bin/sso-443-authorize.py` 是指向实机工作树的符号链接）。在该仓库的克隆上走开发 + 审计（该仓库没有 PR 机制，审计后 fast-forward 合并并推送，实机工作树 `git pull --ff-only`）：`lease_begin` 在 crossdesk 连接之后、`close_stale_aws_tabs()` 之前；`lease_tick` 在主循环顶部，按 100 秒间隔续租，`LEASE_NOT_OWNER` 重取一次（≤30 秒）失败即中止；`finally` 里 best-effort release 并关闭 hb 会话（DELETE 带鉴权头）；`hb` 为 `None` 时跳过并记 WARN；降级仅限 `-32602 tool not found` 与连接层不可达；另加自检模式 `SSO443_LEASE_ONLY=1`（只跑租约段，不连 crossdesk、不碰前台），供 P1.5-5 在不触发授权的情况下验证。81 个 stdlib unittest（测试进程 HOME 隔离 + 审计钩子守卫，不写真实日志、不联网），43 项变异全部被杀。**与 §5.1 的偏差**：§3.5 提到的 Telegram 通知未做，被占用尽次数时沿用既有 fail-closed 路径（`FAIL` 日志 + 退出 1，由下一轮巡检重试），通知属于 P3；续租遇连接不可达时把续租基准推后一个续租间隔（100 秒），而不是每 5 秒重试。遗留的既有行为（未改，README 已写明）：`hb_client_from_config()` 遇 401/403 本来就返回 `None` 并回退旧路径，此时租约随之跳过——与 §5.1"`hb` 为 `None` 时跳过"一致，但与 §3.7"鉴权失败不降级"的字面不同。租约等待最长 180 秒发生在 `authorize()` 的 900 秒 deadline 之前，会把授权页的可用时间压缩约 3 分钟（device code 约 600 秒有效）；只在别的驱动持续占用时发生，失败是 fail-closed。cron 流程下驱动被 SIGTERM 回收时不执行 `finally` 的问题由 P1.5-3b 处理。
+- [x] **P1.5-3b 驱动被终止时的收尾**（P1.5-5(c) 派生）
+  `sso-control.sh renew` 用 `systemd-run` 起临时单元（`KillMode=control-group`），helper 退出后驱动收到 SIGTERM；给 `main()` 开头加 SIGTERM → `SystemExit(143)`，让 `finally` 里的 release、crossdesk 断开、hb 关闭照常执行；二次信号不打断收尾；README 与测试同步。
+  DoD：`py_compile` 与全部单测通过；真实续期的日志里 acquire / renew / release 三条齐全。
+  执行记录（2026-12-19）：在 `todo/P1.5-3b-sigterm` 分支上开发 + 审计后 fast-forward 合并，master `d0ab9c9` 已推送、实机工作树已更新。处理器装在 `main()` 最开头（自检分支之前），首个 SIGTERM 记 `[lease] 收到 SIGTERM（helper 已退出），执行收尾` 并 `raise SystemExit(143)`；**收尾已经在执行时再收到 SIGTERM 只记日志不抛**（审计用真实信号实验发现开发版本会在这里打断收尾——而生产上 helper 一返回就触发 SIGTERM，此时脚本多半正在收尾）；收尾跑完仍以 143 结束；二次信号靠 `done` 标志 + `SIG_IGN` 双保险。最坏收尾耗时 release 20s + disconnect 30s + hb 关闭 30s ≈ 80 秒，小于 systemd 的 90 秒停止超时。98 个用例（含 1 例用真实信号端到端），变异 25 项 23 杀 2 等价存活。真实验证：自检模式取得租约 3 秒后发真实 SIGTERM → `release ok`、退出 143；09:52 的真实 cron 续期 `acquire ok` → 确认 → `收到 SIGTERM` → `release ok`（同一秒释放）。DoD 后半句里的 `renew` 记录要等一轮持续 100 秒以上的真实续期（09:52 这一轮只有 50 秒），随 P1.5-5(c) 一并补记。
+- [x] **P1.5-4 改 skill `gemini-brainstorm-443`**
   按 §5.2：写序列内每条 OS 级命令改为全路径加 `-c` 的 `lease exec --holder gemini-brainstorm --purpose "BS-NNN" -- …`；需要截图（`switch_tab`）的写序列走混合流程（MCP acquire → CLI `adopt` → `exec` → MCP release）；点完发送立即 release；轮询期间不持有；`exec` 退出 75 时轮询 `status`，持有者为 `aws-sso-auth` 时告知用户预计 ≤15 分钟。
   DoD：skill 在 44.3 上完整跑通一轮头脑风暴（含一次带截图的写序列）。
+  执行记录（2026-12-19，编排者直接执行）：skill 改为 v0.2.0 → v0.2.1。写序列纪律：读操作不持有；写序列（一切 xdotool 与 `switch_tab` 等前台变更类 MCP 调用）先取得租约——混合流程：MCP `input_lease_acquire` → CLI `lease adopt` → 每条 xdotool 用 `lease exec` 包 → 立即 `input_lease_release`；轮询期间不持有；被占时每 30 秒查 `status`，`holder=aws-sso-auth` 告知用户通常 4–7 分钟、最长 15 分钟，其他持有者超过 TTL 仍持有则报告并停止；只有旧 server（`-32602`）降级并改用进程探测兜底。**与任务原文的两处偏差**：① 验证时本会话的 MCP 工具清单里没有 `input_lease_*`（server 升级后 Hermes 未重启，工具清单不会自动刷新），所以"MCP 取得 → CLI 认领"的主路径未能实测；验证走的是 skill 里写明的 CLI 回退路径（`lease acquire --holder gemini-brainstorm --purpose …` → `switch_tab` → `exec` → `lease release`），主路径留到 P2 启用 strict 之前补做（届时 Hermes 需重启）。② `--purpose` 只在取得时需要，`exec` 不带。验证（BS-002，07:45–08:04）：流程 A 与带图的流程 C（写序列内截图确认附件）完整跑通，四个写序列共 17 条 `lease exec` 全部退出 0，持有 28 / 89 / 131 / 7 秒，每次释放后 `held: false`、token 目录为空，轮询期间始终未持有。验证中发现的 8 处 skill 文本问题已在 v0.2.1 修正（写序列开头先确认可见 tab、默认 TTL 120 秒与 `exec` 的续租范围、重命名按 Return 前核对对话框输入、回复刚完成时 text 为空改读 html 等）。
 - [ ] **P1.5-5 44.3 端到端验证**
   (a) CLI `acquire --holder test-blocker` 占用 → 执行 auth 驱动的租约段，日志显示每 30 秒重试、累计 180 秒后通知退出；释放后可正常取得。
   (b) 占用期间跑 Gemini 头脑风暴：读操作全部正常；写操作得到 75 并轮询；释放后写成功。
-  (c) 下一次真实续期后，`~/.hermes/logs/sso-443-authorize-*.log` 中 acquire / renew / release 三条记录齐全。
+  (c) 下一次真实续期后，`~/.hermes/logs/sso-443-authorize.log` 中 acquire / renew / release 三条记录齐全（驱动的 `log()` 写这个汇总文件；每次运行另建的 `sso-443-authorize-<时间戳>.log` 只接 stdout / stderr，里面没有 `[lease]` 行）。
   DoD：(a)(b) 当场通过；(c) 以真实窗口的日志为准，可后补勾选。
-- [ ] **P1.5-6 文档**
+  执行记录（2026-12-19）：(b) 已通过——`test-blocker` 占用期间 BS-002 的读操作（navigate、合成 click、get_field_state、list_tabs）全部正常；第一次 `lease acquire` 退出 75（stderr `Error [LEASE_HELD]: holder=test-blocker …`），未做任何写入，按 30 秒轮询到 `held: false` 后重做写序列成功。
+  (a) 已通过（P1.5-3 部署后，08:56–08:59，用驱动的自检模式 `SSO443_LEASE_ONLY=1` 跑真实 server 上的租约段，不触发授权）：CLI `lease acquire --holder test-blocker --ttl 600` 占用后，日志每 30 秒一行 `[lease] acquire 被占（第 N/6 次，wait_s=30）: holder=test-blocker …`（08:56:49 → 08:59:19），累计 180 秒后 `FAIL: 前台租约被占用，已等待约 180 秒，放弃本次续期`，退出 1，未持有故未调用 release；释放后重跑 6 秒内 `acquire ok` / `renew ok` / `release ok` 三条齐全，退出 0。
+  (c) 进行中，发现并派生了 **P1.5-3b**：08:50 的第一轮真实续期已按预期在第一个前台动作之前取得租约（`[lease] acquire ok` 紧跟在 crossdesk 连接之后、关闭残留 tab 之前），但没有 release 记录——cron 流程里 helper 一退出，systemd 就按控制组对驱动发 SIGTERM，而脚本没有信号处理，`finally` 不执行；租约只能靠 300 秒 TTL 过期（实测 08:54 仍被上一轮的租约占着，同名的新会话也要等它过期），crossdesk 会话也不会正常断开。P1.5-3b 给 `main()` 加 SIGTERM → `SystemExit(143)` 的处理，使收尾照常执行；部署后以真实续期的日志补 (c) 的 acquire / renew / release 三条记录。
+  (c) 部分完成（2026-12-19 09:52，P1.5-3b 部署后的第一轮真实续期）：`acquire ok`（09:52:46，在第一个前台动作之前）→ 确认 → `收到 SIGTERM，执行收尾` → `release ok`（09:53:36，与被回收同一秒）。这一轮只用了 50 秒，不到 100 秒的续租间隔，所以没有 `renew` 记录；`renew` 要等一轮完整登录（约 4 分钟）的真实续期，届时补记并勾选。租约段的续租路径已由自检模式在真实 server 上验证（08:59:21–26：acquire ok / renew ok / release ok）。
+- [x] **P1.5-6 文档**
   `docs/OPERATIONS.md` §4 由 pgrep 约定改写为租约流程（pgrep 保留为 server 不可用时的兜底）；§5.3 登记 `aws-sso-auth` 与 `gemini-brainstorm` 两个 holder 及各自持有窗口。
 
 ### 11.4 P2 会话隔离与强制
