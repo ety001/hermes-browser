@@ -90,7 +90,13 @@ func startHTTPServer(cfg *config.Config, mcpServer *mcp.Server) *http.Server {
 	sseServer := mcp.NewStreamableHTTPHandler(mcpServer)
 
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", auth.HTTPMiddleware(sseServer, cfg.GetHTTPToken()))
+	// The P2-8a session-origin log wraps the MCP handler INSIDE the auth
+	// middleware (internal/mcp/session_origin.go): only authenticated
+	// requests reach it, so an initialize answered 401 never logs. It logs
+	// exactly one [session_origin] line per MCP session, at initialize —
+	// the session-ID → client mapping the P2-8 observation period joins
+	// the [input_lease] verdict lines against.
+	mux.Handle("/mcp", auth.HTTPMiddleware(mcp.LogSessionOrigin(sseServer), cfg.GetHTTPToken()))
 
 	// Health check endpoint (no auth required)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
