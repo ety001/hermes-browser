@@ -1,9 +1,16 @@
 // P2-5 audit additions (docs/PLAN-INPUT-LEASE.md §11.4): the parts of §2.3 /
-// §3.6 / §3.2 the first cut of the e2e layer left unexercised on the real
-// transport — new_tab and close_tab as foreground tools, the locked navigate
-// and background close_tab as NON-foreground forms, advisory on every
-// foreground tool, the remaining session-scoped tab-state paths, and the CLI
-// faces of "held", "not owner" and "renew while the command runs".
+// §3.6 / §3.2 / §3.3 the first cut of the e2e layer left unexercised on the
+// real transport —
+//
+//   - the rejection set is exactly §2.3: every registered tool classified,
+//     the six foreground forms rejected in strict and warned in advisory for
+//     a non-holder, and the non-foreground FORMS of the same tools (a locked
+//     navigate, a locked new_tab, close_tab of a background tab) left alone;
+//   - the remaining session-scoped tab-state paths: unlock_tab, navigate and
+//     new_tab reading only their own session's lock, the tab-less lock_tab,
+//     new_tab's last tab;
+//   - the CLI faces of "held", "not owner", "stale token" and "renew while
+//     the command runs".
 //
 // Same rig as e2e_lease_test.go: real mcp-go server behind the production
 // Streamable HTTP wiring, real MCP client sessions, the fake extension on the

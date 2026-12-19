@@ -295,6 +295,7 @@ func TestE2EMCPFaceSeesTheLeaseUnavailableShapes(t *testing.T) {
 		mux.Handle("/mcp", auth.HTTPMiddleware(h, e2eToken))
 		ts := httptest.NewServer(mux)
 		t.Cleanup(ts.Close)
+		t.Cleanup(func() { _ = h.Shutdown(context.Background()) }) // stop the old binary's session sweeper
 
 		// initialize is normal on an old binary: a driver learns of it only
 		// on the tool call.
