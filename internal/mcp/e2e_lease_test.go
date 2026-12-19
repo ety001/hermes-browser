@@ -414,6 +414,12 @@ type leaseStack struct {
 	addr    string
 	baseURL string
 
+	// originLog mounts the P2-8a session-origin middleware between the auth
+	// middleware and the instance, the production order (main.go); only the
+	// origin-log e2e suite sets it, so the other suites' stderr keeps
+	// exactly the [input_lease] lines their assertions count.
+	originLog bool
+
 	// handler is the instance currently serving /mcp. restart() swaps it
 	// (with hub and srv) for a fresh one behind the same listener; the
 	// serving goroutines read it, hence the atomic pointer.
@@ -425,6 +431,19 @@ type leaseStack struct {
 	// handler runs), so a test can wait for a call it knows will block —
 	// reqs only records a request once it has completed.
 	arrived map[string]int
+}
+
+// newLeaseStackWithOriginLog is newLeaseStack with the P2-8a session-origin
+// middleware mounted between the auth middleware and the current instance —
+// auth.HTTPMiddleware(mcp.LogSessionOrigin(instance), …), the production
+// wiring of cmd/server/main.go's startHTTPServer.
+func newLeaseStackWithOriginLog(t *testing.T, mode string) *leaseStack {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.InputLease.Mode = mode
+	st := &leaseStack{cfg: cfg, originLog: true, arrived: map[string]int{}}
+	st.start(t)
+	return st
 }
 
 // newLeaseStack builds the stack with config.DefaultConfig() and the given
@@ -454,8 +473,17 @@ func clearLeaseEnv(t *testing.T) {
 
 func newLeaseStackWithConfig(t *testing.T, cfg *config.Config) *leaseStack {
 	t.Helper()
-	clearLeaseEnv(t)
 	st := &leaseStack{cfg: cfg, arrived: map[string]int{}}
+	st.start(t)
+	return st
+}
+
+// start is the boot sequence every constructor shares: env isolation, the
+// first instance behind the listener, the CLI-facing config file and the
+// fake extension.
+func (st *leaseStack) start(t *testing.T) {
+	t.Helper()
+	clearLeaseEnv(t)
 
 	// boot builds the instance behind the listener: the hub is created
 	// here and handed to mcp.NewServer so the test can attach the fake
@@ -481,15 +509,20 @@ func newLeaseStackWithConfig(t *testing.T, cfg *config.Config) *leaseStack {
 
 	st.ext = startE2EExt(t)
 	st.connectExt(t)
-	return st
 }
 
 // routes is the /mcp mount in front of the listener: the recording
 // middleware (the test's observer — it outlives a restart), the production
-// auth middleware, and the instance currently serving.
+// auth middleware, and — when originLog is set, as in the P2-8a suite — the
+// session-origin middleware between auth and the instance currently serving,
+// the production order of cmd/server/main.go's startHTTPServer.
 func (st *leaseStack) routes() http.Handler {
+	var inner http.Handler = st
+	if st.originLog {
+		inner = mcp.LogSessionOrigin(st)
+	}
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", st.recording(auth.HTTPMiddleware(st, e2eToken)))
+	mux.Handle("/mcp", st.recording(auth.HTTPMiddleware(inner, e2eToken)))
 	return mux
 }
 
@@ -606,6 +639,16 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+// Flush forwards to the underlying writer when it supports streaming.
+// mcp-go type-asserts http.Flusher on the handler chain (GET SSE streams
+// and POST→SSE upgrades); without this pass-through the recording
+// middleware would answer every GET 405 "Streaming unsupported".
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func e2eToolCalled(body []byte) string {
