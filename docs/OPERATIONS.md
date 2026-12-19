@@ -142,7 +142,7 @@ strict 下"纯 CLI 取得的租约对任何 MCP 会话都算非持有者"——�
 
 ### 44.3 当前部署状态（2026-12-20）
 
-以 PLAN-INPUT-LEASE.md 的 P2-7 执行记录为准：44.3 运行的是 master `850f2c9` 的构建（2026-12-19 23:54 部署，sha256 `29a3a40e…`），`deploy.yaml` 的 `input_lease` 段只有 `mode: advisory`（其余三个键取默认值；部署前的配置备份为 `configs/deploy.yaml.p2bak`，旧二进制的备份为 `hermes-browser.bak-20261219-2354`）。该构建含 P2-1～P2-5：tab lock 按 MCP 会话隔离、server 不再向扩展同步 lock、强制钩子在 advisory 下生效。所以 44.3 当前**只警告、不拒绝**：不持租约的会话调用前台工具照常执行，结果末尾追加 `Warning [LEASE_*]`，并在 server 日志留一行 `[input_lease]`（P2-7 的生产探针与两套驱动的冒烟都实测过，见 PLAN）。观察 ≥1 周（P2-8）后切 `strict` 属于 P2-9，**尚未执行**。
+以 PLAN-INPUT-LEASE.md 的 P2-7 / P2-8a 执行记录为准：44.3 运行的是 master `79896cc` 的构建（2026-12-20 01:43 部署，sha256 `9a3a2162…`；P2-7 于 2026-12-19 23:54 首次部署的是 `850f2c9`），`deploy.yaml` 的 `input_lease` 段只有 `mode: advisory`（其余三个键取默认值；部署前的配置备份为 `configs/deploy.yaml.p2bak`，旧二进制的备份为 `hermes-browser.bak-20261219-2354`）。该构建含 P2-1～P2-5 与 P2-8a（会话来源日志）：tab lock 按 MCP 会话隔离、server 不再向扩展同步 lock、强制钩子在 advisory 下生效。所以 44.3 当前**只警告、不拒绝**：不持租约的会话调用前台工具照常执行，结果末尾追加 `Warning [LEASE_*]`，并在 server 日志留一行 `[input_lease]`（P2-7 的生产探针与两套驱动的冒烟都实测过，见 PLAN）。观察 ≥1 周（P2-8）后切 `strict` 属于 P2-9，**尚未执行**。
 
 ### 切换强制模式的操作步骤（备查；`advisory` 已于 2026-12-19 随 P2-7 执行，`strict` 待 P2-9）
 

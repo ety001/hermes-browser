@@ -474,12 +474,14 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 | P2-5 | 隔离与强制模式测试 | P2-3、P2-4 | 2h |
 | P2-6 | 文档：DESIGN 重写、backlog 关闭 | P2-5 | 1.5h |
 | P2-7 | 合并、部署，44.3 切 advisory | P2-6 | 0.5h |
-| P2-8 | 观察 ≥1 周 `[input_lease]` 日志来源 | P2-7 | 日历时间 |
+| P2-8 | 观察 ≥1 周 `[input_lease]` 日志来源 | P2-7、P2-8a | 日历时间 |
+| P2-8a | 会话来源日志 `[session_origin]`（P2-8 的归因前置） | P2-7 | 1.5h |
 | P2-9 | 切 strict 与回归冒烟 | P2-8 | 0.5h |
 | P3-1 | `status --json` 接入监控 | P2-9 | 按需 |
 | P3-2 | 占用超时 Telegram 通知 | P2-9 | 按需 |
 | P3-3 | 调研 OQ1（人工接管） | — | 按需 |
 | P3-4 | 评估 OQ2（同 tab 并发写） | — | 按需 |
+| P3-5 | `[input_lease]` 行对方向控制符的转义（与 `[session_origin]` 相同） | — | 按需 |
 
 ### 11.1 P0 基线加固
 
@@ -719,9 +721,14 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   - DoD 满足：44.3 上 advisory 生效，两个驱动的正常流程均不受影响。
 - [ ] **P2-8 观察 ≥1 周**
   每天统计 server 日志中的 `[input_lease]` 行，逐条归因到已知驱动；出现未解释来源则先修驱动再继续观察。
-  注意（P2-4 审计补充）：日志行按 §11.4 P2-4 执行记录的解析规则读取（裸 token 或 JSON 字符串值，一条判定一个物理行）。`session=` 是 mcp-go 的会话 ID（形如 `mcp-session-<uuid>`，客户端每次 initialize 都会换），**不指名客户端**——要把一条违规对到"已知驱动"，需要另一份对应关系：同一时段驱动自己的日志，或 server 侧在 `initialize` 时记下 `clientInfo`（现在不记）。观察期开始前先定下这个对应办法，或把"未解释来源"定义为"holder 不是两个已知驱动、且无法与已知客户端对上的调用"，否则下面的 DoD 无法判定。
+  注意（P2-4 审计补充）：日志行按 §11.4 P2-4 执行记录的解析规则读取（裸 token 或 JSON 字符串值，一条判定一个物理行）。`session=` 是 mcp-go 的会话 ID（形如 `mcp-session-<uuid>`，客户端每次 initialize 都会换），**不指名客户端**——要把一条违规对到"已知驱动"，需要另一份对应关系：同一时段驱动自己的日志，或 server 侧在 `initialize` 时记下 `clientInfo`（P2-8a 起会记，见下方观察期记录）。观察期开始前先定下这个对应办法，或把"未解释来源"定义为"holder 不是两个已知驱动、且无法与已知客户端对上的调用"，否则下面的 DoD 无法判定。
   DoD：连续 7 天无未解释来源。
-  - **P2-8a 会话来源日志（P2-8 的归因前置，2026-12-20 落地；P2-8 本体未开始，勾选状态未动）**
+  观察期记录：
+  - **归因办法（观察期开始前定下，即 P2-8a）**：server 在每个 MCP 会话 `initialize` 时写一行 `[session_origin] id=<会话 ID> client=<clientInfo.name> version=<clientInfo.version> from=<客户端 IP>`，按会话 ID 与 `[input_lease]` 行连接。已知客户端名：CLI `hermes-browser-lease-cli`、SSO 续期驱动 `sso-443-authorize`、Hermes 网关 `hermes-agent`（本机源码核实，待 44.3 上实际出现）。
+  - **起点**：2026-12-20 01:43（P2-8a 部署到 44.3 并在生产上验证连接成立之后；见下方 P2-8a 的部署记录）。44.3：master `79896cc` 的构建（sha256 `9a3a21624b77b4b8`），`mode=advisory`。
+  - **每日巡检**：Hermes 的 cron 任务 `43ad007b5102`（每天 09:25，脚本 `~/.hermes/scripts/hermes-browser-lease-watch.py`，正常静默、异常才发 Telegram，查询失败也告警）。它取过去 24 小时的两类日志行与本机 SSO 驱动的活动，逐行归类——`probe`（部署 / 验证探针）与 `brainstorm-cli-fallback`（`holder=gemini-brainstorm` 且 `purpose` 以 `BS-` 开头：Hermes 工具清单未刷新时 skill 走 CLI 回退）算已解释；`sso-driver-foreground`、`cli-foreground`、`agent-foreground-no-lease`、`reject-under-advisory`、`service-down`、`journal-panic` 算需要处理（strict 下会被拒或服务异常）；找不到来源行的会话记为未归因（Hermes 网关在刷新工具清单之前的旧会话属于这种情况）。观测值每次全量写入 `~/.hermes/logs/hermes-browser-lease-watch.log`。
+  - **计数规则**：一个自然日内每次巡检都查询成功、无"需要处理"类、且窗口 ≥20 小时，才算干净的一天；连续 7 个干净日达成 DoD（12-21 起算，最早 2026-12-27 的巡检判定）。巡检脚本用伪造 ssh 跑过 18 个场景（`~/.hermes/scripts/hermes-browser-deploy/lease-watch-selftest.py`）。
+  - [x] **P2-8a 会话来源日志（P2-8 的归因前置；2026-12-20 合并 `79896cc`（PR #25），01:43 部署到 44.3）**
     新增 `internal/mcp/session_origin.go` 的导出 HTTP 中间件 `LogSessionOrigin(next http.Handler) http.Handler`，接线在 `cmd/server/main.go` 的 `startHTTPServer`：`mux.Handle("/mcp", auth.HTTPMiddleware(mcp.LogSessionOrigin(sseServer), cfg.GetHTTPToken()))`——日志中间件在**鉴权内层**，未带凭证的请求（401）不产生日志。每个 MCP 会话在 `initialize` 时写**一行**到 server 的 stderr：`[session_origin] id=<会话 ID> client=<clientInfo.name> version=<clientInfo.version> from=<客户端 IP>`。格式与用法见 OPERATIONS §3.7 与 DESIGN §4.4。
     设计要点（对应本任务的要求）：
     - **触发条件**：仅 POST + JSON-RPC `method=="initialize"` 且 `params.clientInfo` 是对象**且 `name` 是 JSON 字符串**（clientInfo 存在但没有 name、或 name 不是字符串视同缺失——`client=""` 的行同样无法归因，只会成为噪声；version 不是字符串时照记、记作 `""`）；`tools/call`、通知、GET（SSE 流）、DELETE、非 JSON body 一律不记——不是访问日志；请求体必须是一个 JSON 值，对象后带尾巴按畸形处理、不记（审计后：与 mcp-go 的 `json.Unmarshal` 一致）。
@@ -734,6 +741,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
     - 变异自检（仓库外副本 scratch/p28a，7 个全部被杀）：①去掉 main.go 接线 → `TestSessionOriginLogWiredInsideAuth` 有凭证用例 0 行失败；②去掉 initialize 过滤（记每个 POST）→ 不记矩阵与 e2e 失败（e2e 见 3 行）；③ID 改取请求头 → ID 来源用例与 e2e（0 行）失败；④不恢复 body → 逐字节断言与超上限用例失败；⑤把 Authorization 值记进 from → 单元（字段值不符）与 e2e（token 出现在行里）失败；⑥去掉截断 → 截断用例失败；⑦移到鉴权外层 → 首轮**存活**（无凭证且无请求会话头时"两者都没有就不记"把顺序问题遮住了），把无凭证用例补上**带请求 Mcp-Session-Id 的变体**后杀死（401 响应无会话头，回退请求头就落行）——该变体已并入 `TestSessionOriginLogWiredInsideAuth`，第二轮确认被杀。
     - 与要求的出入：无实质出入。"缺 clientInfo 不记"细化为"clientInfo 缺 name 同样不记"（写明理由如上；审计后进一步：只有 `name` 必须是字符串，`version` 不是字符串也照记，`clientInfo` 逐字段解码、请求体须是一个 JSON 值）；`from` 按任务原文按字节截断、其余按 rune；变异⑦首轮存活属于测试缺口而非实现缺口，已补测。
     - 审计记录（2026-12-20，针对原提交 `f5982d2`；修复为其后的 `4575033`（test）、`d1dd9c5`（fix）、`d460979`（test）、`a35c8a3`（test）与本条所在的 `docs(lease):` 提交，未 push、未合并）：① **变异**——仓库外副本、独立于开发自检的 57 项（`scratch/p28a-audit`，`go test -race -count=1 -run SessionOrigin ./internal/mcp/ ./cmd/server/`，全部可编译：首版 5 项被编译器杀死的改写后重跑）。原提交上 **15 项存活**，全是测试缺口：去掉动词判断 / DELETE 也读 body、去掉"header 留存"回退、去掉快照、去掉 Flush 透传 / Flush 空实现、去掉互斥锁、不恢复 ContentLength（原用例的 `httptest.NewRequest` 已知长度，恢复与否不可观察）、1 MiB 边界差一、读错误时丢已读前缀、读错误当完整、64 rune 边界差一、非 host:port 分支删除、clientInfo 为字符串也记、空白 name 跳过。修复后 **57 项中 55 项被杀**（去互斥锁由 `TestSessionOriginConcurrentLinesAreSerializedByTheMutex` 的 DATA RACE 杀，其余均由断言杀），**2 项等价存活**：`r.Body == nil` 返回 false——nil body 解析不出 initialize，两种返回同路径；按字节截断的 `<=` 改 `<`——恰好 64 字节时截到 64 字节就是原值（按 rune 截断带 `…` 终止符，故不等价、被杀）。② **真实二进制**（修复后的树 `go build`；临时 HOME、回环空闲端口、假 token、`timeout` 父进程；跑前跑后真实 HOME 均无 `~/.hermes-browser`，临时 HOME 为空）：66 项探针全过——无凭证 / 错 token / 空 Authorization / `Bearer ` 空 token / 带请求会话头的无凭证五种 401 零行；带真实形状 Bearer、Cookie、签名 query、`X-Api-Key`、User-Agent、`_meta` 密钥的 initialize 一行恰四字段、密钥零出现；注入（伪造 `[input_lease]` 行、CR、NUL、无效 UTF-8、RTL、ANSI、超长）一个物理行、独立 Python 解析器四字段往返、无第二行、无原始控制 / 格式符；chunked、`Expect: 100-continue`、恰好 1 MiB 记 / 1 MiB+1 不记 / 1 MiB+200k 不记（均 100 + 200）；逐字节慢速 body 照记、中途放弃的 body 不记且 server 存活；`version:1` → 200 + JSON-RPC 错误 + 会话头 + **一行**（修复前零行——`d1dd9c5` 第一处的来源）；对象后带尾巴 400 零行；`clientInfo` 为字符串 200 + JSON-RPC 错误零行；initialize 带陈旧会话头 → 行里的 id 是**响应头**的新会话；GET 流 / tools 调用 / 通知 / DELETE / 带 body 的 GET 与 DELETE 不加行；advisory 判定行的 `session=` 与来源行 `id=` 连接、恰一行；CLI 三条命令三行、id 互异；SIGTERM 退出 0。skill 的 `e2e_lease_tools.py` 全过。③ **修复的两处行为细化**（设计不变，理由写在上面的要点里）：`clientInfo` 逐字段解码 + 整体 `json.Unmarshal`；控制 / 格式符转义。另加一个测试缝：写入器经包级变量解析（生产仍是 `os.Stderr`）。④ **门禁**：gofmt、`make lint`、`make test-race`（go1.27.3，7 包 ok；`internal/mcp` 50.1s 对 master `bdf0435` 的 49.4s、`internal/cli` 40.5s 对 40.8s、`cmd/server` 1.16s 对 1.20s）；新增用例 `-race -count=10 -shuffle=on` 稳定；`-short` 下全部照跑（无等时间的段）；`extension/` 零改动；非测试代码改动只在 `internal/mcp/session_origin.go` 与 `cmd/server/main.go`。⑤ **文档**：OPERATIONS §3.7 补 CLI 一命令一行（ADR D12）的量级与"不是每请求日志"、`version` 非字符串照记、尾巴按畸形、控制 / 格式符转义、`from` 的含义、已知客户端名的出处（CLI `1.0.0`、SSO 驱动 `1`；Hermes 网关 `hermes-agent` 为源码层核对，44.3 未实测）；DESIGN §4.4 同步。P2-8 / P2-9 的勾选状态未动。
+    - 合并与部署（2026-12-20，编排者）：审计的 5 个提交加 1 处注释更正（`ca8f331`——原注释称"PLAN 明确禁止每请求日志"，PLAN 里没有这句话，审计指出后改写）经 CI 通过后 squash 合并为 `79896cc`（PR #25）。部署脚本在 01:43:00 替换并重启 44.3（sha256 `9a3a21624b77b4b8`，`mode` 仍为 advisory；配置编辑对已有的 advisory 段幂等），验证与 advisory 探针通过，脚本退出码 0。生产验证：重启后 journal 出现 `[session_origin]` 行（`probe`、`hermes-browser-lease-cli`、`p27-probe`），探针那条 `[input_lease]` 行的会话恰有一条来源行。
 - [ ] **P2-9 切 `strict` 与回归冒烟**
   仅改配置为 `mode: strict` 并重启；用双客户端脚本回归 P2-5 的场景，并在 44.3 上实测混合流程（CLI `adopt` 之后 MCP `switch_tab` 不被拒）；回滚方式 = 改回 `advisory` 或 `off`。
   **前提（P2-7 冒烟发现）**：先重启 Hermes 网关，让 44.3 的 MCP 工具清单刷新为 23 个工具。否则 `gemini-brainstorm-443` 拿不到 `input_lease_acquire`，只能走 CLI `lease acquire` 回退，而纯 CLI 租约对任何 MCP 会话都是非持有者——它写序列里的 `switch_tab` 在 strict 下会被拒（advisory 下只是警告，2026-12-20 00:04:18 实测到那一条）。其他经 Hermes 使用 44.3 前台工具的会话同理：strict 生效前确认它们的 skill / 流程已按 §5 接入租约。
@@ -745,4 +753,5 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [ ] **P3-2** 占用超时 Telegram 通知（复用 `sso-control.sh` 的 `notify`）。
 - [ ] **P3-3** 调研 OQ1：crossdesk 人工接管是否有可订阅事件。
 - [ ] **P3-4** 评估 OQ2：同一 tab 被两个会话锁定后的写交错是否需要处理。
+- [ ] **P3-5** `[input_lease]` 行对 Unicode 方向控制符与零宽字符的转义：`leaseLogValue` 渲染 JSON 字面量时，对 Cc / Cf 类字符做与 `[session_origin]` 相同的 `\uXXXX` 后处理（`session_origin.go` 的 `originEscapeFormatChars`，解码值与语法不变）。来源：P2-8a 审计（2026-12-20）——`holder` / `purpose` 是客户端可控文本，这些字符会原样落进 journal，在 `journalctl` 里可造成视觉重排；不影响机器解析与归因。
 
