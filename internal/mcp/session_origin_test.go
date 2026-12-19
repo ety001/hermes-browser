@@ -36,11 +36,39 @@ package mcp
 //   - TestSessionOriginConcurrentInitializesDoNotInterleave — N concurrent
 //     initializes produce N complete, parseable lines, one per session.
 //
+// Audit additions (P2-8a review; each pinned a surviving mutant):
+//
+//   - TestSessionOriginForwardsFlush — the wrapper is an http.Flusher and
+//     Flush reaches the real writer.
+//   - TestSessionOriginRestoresContentLengthOfUnknownLengthBody — a body
+//     that arrived without a declared length (ContentLength -1, chunked
+//     shape) has ContentLength set to the buffered length downstream.
+//   - TestSessionOriginCapBoundary — exactly the cap is logged, one byte
+//     more is not; both pass through byte-for-byte.
+//   - TestSessionOriginTruncationBoundary — 64 runes / 64 bytes exactly pass
+//     unchanged, 65 are cut; a RemoteAddr that is not host:port is used
+//     as-is (unix socket path, capped).
+//   - TestSessionOriginOtherVerbsWithInitializeBodyNeverLog — GET / DELETE /
+//     PUT / OPTIONS with an initialize body are not read and not logged.
+//   - TestSessionOriginNeverLogsCredentials — the line is exactly the four
+//     fields; Bearer token, cookie, query, API-key headers, User-Agent and
+//     the body's other fields never reach stderr.
+//   - TestSessionOriginWritesTheLineOnlyAfterTheHandlerReturned.
+//   - TestSessionOriginReadErrorReplaysDownstream — a body that fails
+//     mid-stream (or after its last byte) is passed through with the same
+//     bytes and the same error at the same offset, unlogged.
+//   - TestSessionOriginSnapshotSurvivesHeaderClearing,
+//     TestSessionOriginHeaderSetWithoutWritingStillLogs — the two fallbacks
+//     behind the response-header snapshot.
+//   - TestSessionOriginWhitespaceOnlyNameIsLogged — "   " is a name.
+//
 // The production wiring (inside the auth middleware, on the real transport)
 // is pinned by cmd/server/main_test.go and the e2e layer's origin-log stack.
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -415,6 +443,13 @@ func TestSessionOriginSkipsNonInitialize(t *testing.T) {
 		{"clientInfo with empty name", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"","version":"1"}}}`},
 		{"non-JSON body", http.MethodPost, `this is not json at all`},
 		{"JSON array body", http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"x","version":"1"}}}]`},
+		{"clientInfo is a string", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":"str-client"}}`},
+		{"clientInfo is null", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":null}}`},
+		{"clientInfo is an array", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":[{"name":"x"}]}}`},
+		{"name is a number", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":123,"version":"1"}}}`},
+		{"name is null", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":null,"version":"1"}}}`},
+		{"name is an object", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":{"nested":"x"}}}}`},
+		{"params is a string", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":"clientInfo"}`},
 		{"empty body", http.MethodPost, ``},
 		{"GET", http.MethodGet, ``},
 		{"DELETE", http.MethodDelete, ``},
@@ -608,5 +643,410 @@ func TestSessionOriginConcurrentInitializesDoNotInterleave(t *testing.T) {
 	}
 	if len(seen) != n {
 		t.Errorf("%d distinct sessions logged, want %d", len(seen), n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Audit additions (P2-8a review): the properties the first version asserted
+// only indirectly, each pinned at the boundary or on the path a mutation
+// would take. Every test here killed a surviving mutant of session_origin.go.
+// ---------------------------------------------------------------------------
+
+// originCountingReader counts Read calls: "the middleware did not read the
+// body" is observable as zero reads.
+type originCountingReader struct {
+	r     io.Reader
+	reads int
+}
+
+func (c *originCountingReader) Read(p []byte) (int, error) {
+	c.reads++
+	return c.r.Read(p)
+}
+
+// originFailingReader yields data in chunks of at most chunk bytes up to
+// failAt bytes, then err (sticky) instead of EOF — a body that breaks off
+// or fails after its last byte.
+type originFailingReader struct {
+	data   []byte
+	failAt int
+	chunk  int
+	err    error
+	off    int
+}
+
+func (r *originFailingReader) Read(p []byte) (int, error) {
+	if r.off >= r.failAt {
+		return 0, r.err
+	}
+	n := len(p)
+	if n > r.chunk {
+		n = r.chunk
+	}
+	if n > r.failAt-r.off {
+		n = r.failAt - r.off
+	}
+	n = copy(p, r.data[r.off:r.off+n])
+	r.off += n
+	return n, nil
+}
+
+// originClearingWriter is the smallest http.ResponseWriter whose header map
+// the handler can clear AFTER WriteHeader — httptest.ResponseRecorder
+// snapshots the map at WriteHeader, so a post-return read cannot observe a
+// deletion there; over a real connection the map is the same one.
+type originClearingWriter struct {
+	h      http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func newOriginClearingWriter() *originClearingWriter {
+	return &originClearingWriter{h: http.Header{}}
+}
+
+func (c *originClearingWriter) Header() http.Header { return c.h }
+func (c *originClearingWriter) WriteHeader(code int) {
+	if c.status == 0 {
+		c.status = code
+	}
+}
+func (c *originClearingWriter) Write(p []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	return c.body.Write(p)
+}
+
+// TestSessionOriginForwardsFlush: the wrapper the handler sees for an
+// initialize is an http.Flusher and Flush reaches the real writer. mcp-go
+// type-asserts http.Flusher on its writer (CanStream); a wrapper that drops
+// the interface would turn the streaming paths it wraps into 405s.
+func TestSessionOriginForwardsFlush(t *testing.T) {
+	cap := captureOriginStderr(t)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "not a flusher", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set(server.HeaderKeySessionID, "mcp-session-flush")
+		w.WriteHeader(http.StatusOK)
+		f.Flush()
+		_, _ = w.Write([]byte("ok"))
+	})
+	rec := httptest.NewRecorder()
+	LogSessionOrigin(next).ServeHTTP(rec, originPost(t, originInitBody("flush-probe", "0"), ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handler saw a non-flusher: status %d body %q", rec.Code, rec.Body.String())
+	}
+	if !rec.Flushed {
+		t.Errorf("the handler's Flush never reached the underlying ResponseWriter")
+	}
+	if lines := cap.originLines(); len(lines) != 1 {
+		t.Errorf("logged %d line(s), want 1 (%q)", len(lines), cap.String())
+	}
+}
+
+// TestSessionOriginRestoresContentLengthOfUnknownLengthBody: a body whose
+// length the request did not declare (ContentLength -1 — what a chunked
+// request arrives as) is fully known after the buffer, and the middleware
+// says so. httptest.NewRequest only sets -1 for an unknown reader type,
+// which is exactly the shape used here.
+func TestSessionOriginRestoresContentLengthOfUnknownLengthBody(t *testing.T) {
+	cap := captureOriginStderr(t)
+	body := originInitBody("unknown-length", "3")
+	r := httptest.NewRequest(http.MethodPost, "/mcp", io.NopCloser(&originCountingReader{r: strings.NewReader(body)}))
+	if r.ContentLength != -1 {
+		t.Fatalf("fixture: ContentLength = %d, want -1 (unknown length)", r.ContentLength)
+	}
+	_, res := runOriginThroughStub(t, r, "mcp-session-unknown-length", "ok", 0, "")
+	if string(res.body) != body {
+		t.Errorf("downstream body = %q, want the original byte-for-byte", res.body)
+	}
+	if res.contentLength != int64(len(body)) {
+		t.Errorf("downstream ContentLength = %d, want %d (the buffered length once the whole body is known)", res.contentLength, len(body))
+	}
+	if lines := cap.originLines(); len(lines) != 1 {
+		t.Errorf("logged %d line(s), want 1", len(lines))
+	}
+}
+
+// TestSessionOriginCapBoundary: the body cap is inclusive — exactly
+// sessionOriginMaxBodyBytes is still parsed and logged, one byte more is
+// not — and either way the downstream handler reads the original bytes with
+// a truthful ContentLength.
+func TestSessionOriginCapBoundary(t *testing.T) {
+	initPart := originInitBody("cap-edge", "0")
+	exactly := initPart + strings.Repeat(" ", sessionOriginMaxBodyBytes-len(initPart))
+	if len(exactly) != sessionOriginMaxBodyBytes {
+		t.Fatalf("fixture: %d bytes, want exactly the cap", len(exactly))
+	}
+	oneOver := exactly + " "
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantLog bool
+	}{
+		{"exactly at the cap", exactly, true},
+		{"one byte over", oneOver, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cap := captureOriginStderr(t)
+			_, res := runOriginThroughStub(t, originPost(t, tc.body, ""), "mcp-session-cap-edge", "ok", 0, "")
+			if got := len(cap.originLines()); (got == 1) != tc.wantLog || got > 1 {
+				t.Errorf("logged %d line(s), want %v", got, map[bool]string{true: "1", false: "0"}[tc.wantLog])
+			}
+			if string(res.body) != tc.body {
+				t.Errorf("downstream body = %d bytes, want the original %d byte-for-byte", len(res.body), len(tc.body))
+			}
+			if res.contentLength != int64(len(tc.body)) {
+				t.Errorf("downstream ContentLength = %d, want %d", res.contentLength, len(tc.body))
+			}
+		})
+	}
+}
+
+// TestSessionOriginTruncationBoundary: a value of exactly 64 runes / 64
+// bytes passes UNCHANGED (no "…"); one more is cut to 64 + "…". A RemoteAddr
+// that is not host:port (no TCP listener produces one, but a unix socket
+// would) is used as-is, capped at 64 bytes.
+func TestSessionOriginTruncationBoundary(t *testing.T) {
+	cases := []struct {
+		name       string
+		client     string
+		version    string
+		remoteAddr string
+		wantClient string
+		wantFrom   string
+	}{
+		{"64 runes exactly", strings.Repeat("n", 64), strings.Repeat("v", 64), "192.0.2.10:4711", strings.Repeat("n", 64), "192.0.2.10"},
+		{"65 runes", strings.Repeat("n", 65), strings.Repeat("v", 65), "192.0.2.10:4711", strings.Repeat("n", 64) + "…", "192.0.2.10"},
+		{"not host:port, 64 bytes exactly", "edge", "1", strings.Repeat("a", 64), "edge", strings.Repeat("a", 64)},
+		{"not host:port, 65 bytes", "edge", "1", strings.Repeat("a", 65), "edge", strings.Repeat("a", 64)},
+		{"unix socket path", "edge", "1", "/run/hermes-browser/mcp.sock", "edge", "/run/hermes-browser/mcp.sock"},
+		{"ipv6 host:port", "edge", "1", "[2001:db8::1]:4711", "edge", "2001:db8::1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cap := captureOriginStderr(t)
+			r := originPost(t, originInitBody(tc.client, tc.version), "")
+			r.RemoteAddr = tc.remoteAddr
+			_, _ = runOriginThroughStub(t, r, "mcp-session-edge", "ok", 0, "")
+			lines := cap.originLines()
+			if len(lines) != 1 {
+				t.Fatalf("logged %d line(s), want 1", len(lines))
+			}
+			m := parseOriginTestLine(t, lines[0])
+			wantVersion := tc.version
+			if utf8.RuneCountInString(wantVersion) > 64 {
+				wantVersion = string([]rune(wantVersion)[:64]) + "…"
+			}
+			if m["client"] != tc.wantClient || m["version"] != wantVersion || m["from"] != tc.wantFrom {
+				t.Errorf("line = %q\nwant client=%q version=%q from=%q", lines[0], tc.wantClient, wantVersion, tc.wantFrom)
+			}
+		})
+	}
+}
+
+// TestSessionOriginOtherVerbsWithInitializeBodyNeverLog: the verb gate, not
+// the parse, keeps GET / DELETE / PUT quiet — an initialize-shaped body on
+// another verb is never even read, let alone logged, whatever the response
+// header says.
+func TestSessionOriginOtherVerbsWithInitializeBodyNeverLog(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodDelete, http.MethodPut, http.MethodOptions} {
+		t.Run(method, func(t *testing.T) {
+			cap := captureOriginStderr(t)
+			body := originInitBody("wrong-verb", "0")
+			counter := &originCountingReader{r: strings.NewReader(body)}
+			r := httptest.NewRequest(method, "/mcp", io.NopCloser(counter))
+			r.RemoteAddr = "192.0.2.10:4711"
+			r.Header.Set(server.HeaderKeySessionID, "mcp-session-request-side")
+			var readsBeforeHandler int
+			var got []byte
+			next := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				readsBeforeHandler = counter.reads // what the middleware read, before this handler touches the body
+				w.Header().Set(server.HeaderKeySessionID, "mcp-session-response-side")
+				got, _ = io.ReadAll(req.Body)
+				_, _ = w.Write([]byte("ok"))
+			})
+			rec := httptest.NewRecorder()
+			LogSessionOrigin(next).ServeHTTP(rec, r)
+			if lines := cap.originLines(); len(lines) != 0 {
+				t.Errorf("%s with an initialize body logged %d line(s) (%v), want 0", method, len(lines), lines)
+			}
+			if readsBeforeHandler != 0 {
+				t.Errorf("%s: the middleware read the body %d time(s); non-POST bodies must pass through unread", method, readsBeforeHandler)
+			}
+			if string(got) != body || rec.Code != http.StatusOK {
+				t.Errorf("%s: downstream saw %d bytes and answered %d, want the whole body and 200", method, len(got), rec.Code)
+			}
+		})
+	}
+}
+
+// TestSessionOriginNeverLogsCredentials: the one line carries exactly the
+// four fields and nothing of the request's secrets — a realistic Bearer
+// token, a cookie, a signed query, an API-key header, the User-Agent, and
+// the body's other fields (_meta, capabilities, protocolVersion) never
+// reach stderr, even though every one of them is in the middleware's hands.
+func TestSessionOriginNeverLogsCredentials(t *testing.T) {
+	cap := captureOriginStderr(t)
+	const (
+		bearer    = "hb_k9F2wPq7TzXvLmJ3nR8dYcBaE5gH1sU4" // fake, realistic shape
+		cookie    = "sid=8f14e45fceea167a5a36dedd4bea2543"
+		qToken    = "qt-4b6a7c8d9e0f1a2b3c4d5e6f708192a"
+		qAPIKey   = "ak-7d793037a0760186574b0282f2f435e7"
+		xAPIKey   = "xk-b53b3a3d6ab90ce026782647c9785dc"
+		userAgent = "curl/8.5.0 (x86_64-pc-linux-gnu)"
+		metaKey   = "mk-9bf31c7ff062936a96d3c8bd1f8f2ff3"
+		capKey    = "ck-c74d97b01eae257e44aa9d5bade97baf"
+	)
+	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","_meta":{"api_key":"` + metaKey + `","progressToken":"tok-1"},"params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"secret":"` + capKey + `"}},"clientInfo":{"name":"creds-probe","version":"7"}}}`
+	r := originPost(t, body, "")
+	r.URL.RawQuery = "token=" + qToken + "&api_key=" + qAPIKey + "&mode=advisory"
+	r.Header.Set("Authorization", "Bearer "+bearer)
+	r.Header.Set("Cookie", cookie)
+	r.Header.Set("X-Api-Key", xAPIKey)
+	r.Header.Set("User-Agent", userAgent)
+	r.Header.Set("Mcp-Session-Id", "mcp-session-request-side")
+
+	_, _ = runOriginThroughStub(t, r, "mcp-session-creds", `{"session":"mcp-session-creds"}`, 0, "")
+
+	raw := cap.String()
+	want := "[session_origin] id=mcp-session-creds client=creds-probe version=7 from=192.0.2.10"
+	if raw != want+"\n" {
+		t.Errorf("stderr = %q, want exactly %q", raw, want)
+	}
+	for label, secret := range map[string]string{
+		"Bearer token": bearer, "cookie": cookie, "query token": qToken, "query api_key": qAPIKey,
+		"X-Api-Key": xAPIKey, "User-Agent": userAgent, "body _meta.api_key": metaKey, "body capabilities secret": capKey,
+		"progressToken": "tok-1", "protocolVersion": "2025-06-18", "query mode": "mode=advisory", "Authorization scheme": "Bearer ",
+	} {
+		if strings.Contains(raw, secret) {
+			t.Errorf("the line leaks the %s: %q", label, raw)
+		}
+	}
+}
+
+// TestSessionOriginWritesTheLineOnlyAfterTheHandlerReturned: while the
+// handler is still running the log is still empty; the line appears once
+// the handler returned (the P2-8 reader sees a line only for requests that
+// completed).
+func TestSessionOriginWritesTheLineOnlyAfterTheHandlerReturned(t *testing.T) {
+	cap := captureOriginStderr(t)
+	var during string
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(server.HeaderKeySessionID, "mcp-session-late")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+		during = cap.String()
+	})
+	LogSessionOrigin(next).ServeHTTP(httptest.NewRecorder(), originPost(t, originInitBody("late-probe", "0"), ""))
+	if during != "" {
+		t.Errorf("stderr while the handler was still running = %q, want empty", during)
+	}
+	if after := cap.String(); after != "[session_origin] id=mcp-session-late client=late-probe version=0 from=192.0.2.10\n" {
+		t.Errorf("stderr after the handler returned = %q", after)
+	}
+}
+
+// TestSessionOriginReadErrorReplaysDownstream: a body that fails mid-stream
+// reaches the downstream handler as the SAME bytes followed by the SAME
+// error at the SAME offset (an oracle read of the identical reader decides
+// what that is), and nothing is logged. A body that is complete JSON but
+// ends in an error instead of EOF is treated the same way: passed through,
+// not logged — the request did not arrive intact.
+func TestSessionOriginReadErrorReplaysDownstream(t *testing.T) {
+	full := originInitBody("read-err", "0")
+	errBroken := errors.New("fake: connection reset by peer")
+	for _, tc := range []struct {
+		name   string
+		failAt int
+	}{
+		{"breaks off half-way", len(full) / 2},
+		{"complete JSON, then an error instead of EOF", len(full)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cap := captureOriginStderr(t)
+			oracle, oracleErr := io.ReadAll(&originFailingReader{data: []byte(full), failAt: tc.failAt, chunk: 7, err: errBroken})
+			var got []byte
+			var gotErr error
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(server.HeaderKeySessionID, "mcp-session-readerr")
+				got, gotErr = io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusBadGateway)
+			})
+			r := httptest.NewRequest(http.MethodPost, "/mcp", io.NopCloser(&originFailingReader{data: []byte(full), failAt: tc.failAt, chunk: 7, err: errBroken}))
+			r.RemoteAddr = "192.0.2.10:4711"
+			rec := httptest.NewRecorder()
+			LogSessionOrigin(next).ServeHTTP(rec, r)
+			if string(got) != string(oracle) || !errors.Is(gotErr, errBroken) || oracleErr != errBroken {
+				t.Errorf("downstream read (%d bytes, err %v); the same reader read directly gives (%d bytes, err %v)", len(got), gotErr, len(oracle), oracleErr)
+			}
+			if tc.failAt < len(full) && len(oracle) != tc.failAt {
+				t.Fatalf("fixture: the oracle read %d bytes before failing, want %d", len(oracle), tc.failAt)
+			}
+			if lines := cap.originLines(); len(lines) != 0 {
+				t.Errorf("a failed body logged %d line(s) (%v), want 0", len(lines), lines)
+			}
+			if rec.Code != http.StatusBadGateway {
+				t.Errorf("status = %d, want 502 unchanged", rec.Code)
+			}
+		})
+	}
+}
+
+// TestSessionOriginSnapshotSurvivesHeaderClearing: the session ID is taken
+// from the header AS THE CLIENT SAW IT — the snapshot at WriteHeader — so a
+// handler that clears the map on its way out cannot un-log the line.
+func TestSessionOriginSnapshotSurvivesHeaderClearing(t *testing.T) {
+	cap := captureOriginStderr(t)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(server.HeaderKeySessionID, "mcp-session-cleared")
+		w.WriteHeader(http.StatusOK)
+		w.Header().Del(server.HeaderKeySessionID) // too late for the client, and for the log
+		_, _ = w.Write([]byte("ok"))
+	})
+	w := newOriginClearingWriter()
+	LogSessionOrigin(next).ServeHTTP(w, originPost(t, originInitBody("cleared", "0"), ""))
+	lines := cap.originLines()
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "[session_origin] id=mcp-session-cleared ") {
+		t.Errorf("logged %d line(s) (%q), want one naming the cleared header's session", len(lines), cap.String())
+	}
+	if w.status != http.StatusOK || w.body.String() != "ok" {
+		t.Errorf("response = %d %q, want 200 ok", w.status, w.body.String())
+	}
+}
+
+// TestSessionOriginHeaderSetWithoutWritingStillLogs: a handler that sets the
+// session header and returns without WriteHeader/Write (net/http then sends
+// an implicit 200 with that header) is logged from the header map it left
+// behind.
+func TestSessionOriginHeaderSetWithoutWritingStillLogs(t *testing.T) {
+	cap := captureOriginStderr(t)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(server.HeaderKeySessionID, "mcp-session-unwritten")
+	})
+	r := originPost(t, originInitBody("unwritten", "0"), "mcp-session-request-side")
+	LogSessionOrigin(next).ServeHTTP(httptest.NewRecorder(), r)
+	lines := cap.originLines()
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "[session_origin] id=mcp-session-unwritten ") {
+		t.Errorf("logged %d line(s) (%q), want one with the RESPONSE header's id (not the request's)", len(lines), cap.String())
+	}
+}
+
+// TestSessionOriginWhitespaceOnlyNameIsLogged: "   " is a name — non-empty
+// client-chosen text — and is logged quoted, like any other non-bare value.
+// (Whether it should count as name-less was a design choice; this pins the
+// chosen behaviour.)
+func TestSessionOriginWhitespaceOnlyNameIsLogged(t *testing.T) {
+	cap := captureOriginStderr(t)
+	_, _ = runOriginThroughStub(t, originPost(t, originInitBody("   ", " "), ""), "mcp-session-blank", "ok", 0, "")
+	want := `[session_origin] id=mcp-session-blank client="   " version=" " from=192.0.2.10`
+	if lines := cap.originLines(); len(lines) != 1 || lines[0] != want {
+		t.Errorf("logged %q, want exactly %q", cap.String(), want)
 	}
 }
