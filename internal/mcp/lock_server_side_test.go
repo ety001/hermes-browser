@@ -910,6 +910,44 @@ func TestTablessUnlockNeverTouchesSessionState(t *testing.T) {
 	if n != 1 {
 		t.Errorf("len(tabStates) = %d, want 1 (the seeded lock only)", n)
 	}
+	// ... and the verifier without an extension is "not verified", never
+	// "verified absent".
+	if present, verified := sOff.tabListedByExtension(context.Background(), 42); present || verified {
+		t.Errorf("tabListedByExtension without an extension = (present %v, verified %v), want (false, false)", present, verified)
+	}
+}
+
+// TestLockReleaseNeedsAReachableVerifier: the extension drops while the
+// command is in flight. The hub hands the caller its own "Extension
+// disconnected" error — an error RESPONSE, so the release check does run —
+// but the verification list_tabs cannot even be sent. An unreachable
+// verifier proves nothing: the lock stays and no list_tabs reaches the wire.
+func TestLockReleaseNeedsAReachableVerifier(t *testing.T) {
+	const gone = 42
+	re := startRoutingExtension(t, func(ws.Request) ws.Response {
+		return ws.Response{Status: "success", Data: map[string]any{"unlocked": true}}
+	}, func(req ws.Request) bool { return req.Method != ws.MethodUnlockTab }) // only the hook's frame is answered
+	s := newTestServer()
+	re.connect(t, s)
+	consumeConnectUnlock(t, re.frames)
+	drainAll(t, re.frames, 50*time.Millisecond)
+
+	ctx := leaseSessionCtx(s, "dropped")
+	lockSessionTab(t, s, ctx, gone)
+	s.setLastTab("dropped", 7)
+	text := contentAsText(t, s, ctx, nil)
+	expectText(t, "in-flight drop", text, "Error [NO_EXTENSION_CONNECTED]: Extension disconnected")
+
+	if got := s.lockedTab("dropped"); got != gone {
+		t.Errorf("lockedTab(dropped) = %d after the extension dropped mid-command, want %d (no verifier, no release)", got, gone)
+	}
+	if got := s.lastTab("dropped"); got != 7 {
+		t.Errorf("lastTab(dropped) = %d, want 7", got)
+	}
+	got := wireTrace(drainAll(t, re.frames, 150*time.Millisecond))
+	if want := []string{"get_content:42"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("wire = %v, want %v (the verification cannot be sent without an extension)", got, want)
+	}
 }
 
 // TestLockTabWithoutTabIDResolvesActiveTabServerSide pins the new tab_id-less
