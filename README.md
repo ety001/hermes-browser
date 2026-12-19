@@ -146,6 +146,12 @@ browser:
 
 logging:
   level: "info"
+
+input_lease:
+  default_ttl_s: 120          # default lease duration (seconds)
+  max_ttl_s: 600
+  max_wait_s: 30              # server-side cap on a single blocking wait
+  mode: "off"                 # off | advisory | strict (foreground-tool enforcement)
 ```
 
 **Token strategies:**
@@ -319,7 +325,9 @@ All registered as `<name>`. Hermes automatically prefixes with `mcp_hermes_brows
 A `lease` CLI (`hermes-browser lease status|acquire|adopt|exec|release`) drives the same input lease from the browser machine's shell (exit codes 0 / 75 / 1, plus the command's own code for `exec`; token files under `~/.hermes-browser/lease/`) — full reference in [docs/PRODUCT.md](docs/PRODUCT.md) §5.
 
 > **Tab targeting semantics:** every operation resolves a target tab as
-> `lock_tab` state > explicit `tab_id` (only tab-management tools expose it) > last opened tab > active tab.
+> the caller's MCP-session `lock_tab` state > explicit `tab_id` (only tab-management tools expose it) > the session's last opened tab > active tab.
+> The tab lock and the "last tab" are **server-side, per-MCP-session** state — one session's lock never
+> affects another session; session-less callers share one entry with the old global behavior.
 > Content operations work on background (non-active) tabs; `screenshot` requires the tab to be the
 > visible one and never auto-activates. Unlocked `navigate` always opens a NEW tab; with an active
 > lock it loads inside the locked tab. Details: [docs/DESIGN.md](docs/DESIGN.md) §3-§4.
@@ -332,7 +340,7 @@ A `lease` CLI (`hermes-browser lease status|acquire|adopt|exec|release`) drives 
 | `switch_tab` | `tab_id` (req) | `{switched, url, title}` |
 | `new_tab` | `url?` | `{tab_id, url, title}` |
 | `close_tab` | `tab_id?` | `{closed}` |
-| `lock_tab` | `tab_id?` (omit = lock visible tab) | `{locked, tab_id, url, title}` |
+| `lock_tab` | `tab_id?` (omit = server resolves the active tab via `list_tabs`; lock is per MCP session) | `{locked, tab_id, url, title}` |
 | `unlock_tab` | (none) | `{locked, previous_tab_id}` |
 
 ### Navigation & Screenshot
@@ -382,7 +390,7 @@ A `lease` CLI (`hermes-browser lease status|acquire|adopt|exec|release`) drives 
 
 ### Foreground Input Lease (server-side, no extension round trip)
 
-Pure server state (internal/lease + internal/mcp/lease_tools.go): these four never send a WebSocket command and keep working while the extension is disconnected. With the default `input_lease.mode: off` they coordinate drivers but enforce nothing (advisory/strict enforcement lands with plan P2). See [docs/DESIGN.md](docs/DESIGN.md) §4.3.
+Pure server state (internal/lease + internal/mcp/lease_tools.go): these four never send a WebSocket command and keep working while the extension is disconnected. With the default `input_lease.mode: off` they coordinate drivers but enforce nothing; `advisory` appends a `Warning [LEASE_HELD]` / `Warning [LEASE_REQUIRED]` to non-holder foreground calls (which still execute) and logs one `[input_lease]` line per verdict; `strict` rejects them without executing (`Error [LEASE_REQUIRED]` when nobody holds, `Error [LEASE_HELD]` when someone else does). See [docs/DESIGN.md](docs/DESIGN.md) §4.3-§4.4.
 
 | Tool | Parameters | Returns | Failure |
 |------|-----------|---------|---------|
@@ -399,15 +407,17 @@ Pure server state (internal/lease + internal/mcp/lease_tools.go): these four nev
 | `TIMEOUT` | Operation timed out | Increase timeout, check page state |
 | `NAVIGATION_ERROR` | Page navigation failed | Check URL, network, login |
 | `JS_EXECUTION_ERROR` | JavaScript threw (incl. page CSP/Trusted Types rejecting eval, e.g. Gemini) | Use static-injection tools instead (`get_content`, `get_field_state`, `resync_input`) |
-| `TAB_NOT_FOUND` | Tab ID doesn't exist | Run `list_tabs` to refresh |
+| `TAB_NOT_FOUND` | Protocol-level "no such tab" code; the extension raises it only when the routed tab id is 0 (e.g. `switch_tab` without a usable id) — a tab id that no longer exists surfaces as `UNKNOWN` instead | Pass a real `tab_id` (`list_tabs` to get one) |
 | `TAB_CLOSED` | Tab was closed (a protocol constant the extension never emits) | Use a different tab |
+| `UNKNOWN` | Extension catch-all (`err.code \|\| 'UNKNOWN'`): typically a Chrome API rejection on a closed tab or a failed injection/communication on a restricted page; the message is Chrome's own text and locale-dependent | `list_tabs` to confirm the tab still exists, then re-target |
 | `NO_EXTENSION_CONNECTED` | Extension disconnected (also during its 1-30s reconnect window) | Check popup connection status, retry shortly |
-| `PERMISSION_DENIED` | Restricted page (chrome:// etc. cannot be injected) | Use a regular http(s) page |
+| `PERMISSION_DENIED` | Restricted page (chrome:// etc. cannot be injected) — a protocol constant nobody emits today; such failures actually surface as `UNKNOWN` / `JS_EXECUTION_ERROR` | Use a regular http(s) page |
 | `TAB_NOT_VISIBLE` | `screenshot` target is not the visible tab of its window (never auto-activates) | `switch_tab` first |
 | `TAB_LOCKED` | `new_tab` called while a tab lock is active | `navigate` loads inside the locked tab, or `unlock_tab` first |
-| `NO_TAB` | `screenshot`/`execute_js` without a resolvable tab (refuses to guess) | `lock_tab` or pass `tab_id` |
-| `LEASE_HELD` | The input lease is held by someone else and `input_lease_acquire` did not get it — immediately when `wait_s` is 0 (the default), or after a positive `wait_s` ran out | Wait client-side (single `wait_s` ≤ 30) or coordinate with the holder; `input_lease_status` shows holder & remaining seconds |
+| `NO_TAB` | `screenshot`/`execute_js` without a resolvable tab (refuses to guess), or `lock_tab` without `tab_id` when no active tab can be resolved (fail-safe: no lock is set) | `lock_tab` or pass `tab_id` |
+| `LEASE_HELD` | The input lease is held by someone else and `input_lease_acquire` did not get it — immediately when `wait_s` is 0 (the default), or after a positive `wait_s` ran out; in `strict` mode a non-holder's foreground-changing tool call also returns it (rejected, not executed) | Wait client-side (single `wait_s` ≤ 30) or coordinate with the holder; `input_lease_status` shows holder & remaining seconds |
 | `LEASE_NOT_OWNER` | The caller of `input_lease_renew`/`input_lease_release` is not the current holder (expired, released, taken over, or server restarted) | Re-acquire |
+| `LEASE_REQUIRED` | `strict` mode: the caller does not hold the input lease but called a foreground-changing tool (`switch_tab`, `new_tab`, unlocked `navigate`, `close_tab` of the visible tab) and the call was not executed; in `advisory` mode the same code appears as a `Warning` with different wording (`Warning [LEASE_REQUIRED]: the input lease is not held by this session; strict mode would reject <tool>`) appended after the tool result, which still executes | Acquire first (`input_lease_acquire`), then retry |
 
 ---
 
