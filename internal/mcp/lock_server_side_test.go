@@ -110,11 +110,21 @@ func startRoutingExtension(t *testing.T, respond func(req ws.Request) ws.Respons
 // registerBounded hands conn to ws.NewClient on its own goroutine and fails
 // the test — instead of hanging until the package timeout — if registration
 // does not complete within 5 seconds. RegisterClient runs the connect hook;
-// were the hook ever invoked synchronously while the hub lock is held,
-// NewClient would never return (the hook's SendCommand needs that lock),
-// and this bound turns that deadlock into a plain failure.
+// were the hook ever invoked synchronously while the hub lock is held (or
+// on the registration path at all), NewClient would not return in time (the
+// hook's SendCommand needs that lock, and its response needs the read loop
+// that starts only after registration), and this bound turns that into a
+// plain failure. Every stub's connect goes through here, so one regression
+// costs the package seconds, not its whole timeout: the first blocked
+// registration trips a latch and the later connects fail at once.
+var registrationDead atomic.Bool
+
 func registerBounded(t *testing.T, conn *wslib.Conn, s *Server) {
 	t.Helper()
+	if registrationDead.Load() {
+		_ = conn.Close(wslib.StatusNormalClosure, "")
+		t.Fatal("an earlier RegisterClient already blocked: the connect hook must run after the hub lock is released")
+	}
 	done := make(chan struct{})
 	go func() {
 		ws.NewClient(context.Background(), conn, s.hub)
@@ -123,8 +133,9 @@ func registerBounded(t *testing.T, conn *wslib.Conn, s *Server) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
+		registrationDead.Store(true)
 		_ = conn.Close(wslib.StatusNormalClosure, "")
-		t.Fatal("RegisterClient did not return within 5s — the connect hook must run after the hub lock is released")
+		t.Fatal("RegisterClient did not return within 5s — the connect hook must run detached, after the hub lock is released")
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for !s.IsExtensionConnected() {

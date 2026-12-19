@@ -212,23 +212,10 @@ func wireSummary(reqs []ws.Request) string {
 }
 
 // connect dials the tabbed extension and registers the connection with s's
-// hub (same shape as the other stubs' connect methods).
+// hub (bounded: see registerBounded in lock_server_side_test.go).
 func (te *tabbedExtension) connect(t *testing.T, s *Server) {
 	t.Helper()
-	conn, _, err := wslib.Dial(context.Background(), "ws"+te.srv.URL[len("http"):], nil)
-	if err != nil {
-		t.Fatalf("dial the tabbed extension: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
-	ws.NewClient(context.Background(), conn, s.hub)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !s.IsExtensionConnected() {
-		if time.Now().After(deadline) {
-			t.Fatal("the hub never registered the tabbed extension")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	dialExtension(t, te.srv.URL, s)
 }
 
 // awaitConnectUnlock consumes the unlock_tab frame the P2-3 connection hook

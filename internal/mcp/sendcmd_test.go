@@ -92,23 +92,11 @@ func startEchoExtension(t *testing.T) *echoExtension {
 	return ee
 }
 
-// connect dials the echo extension and registers the connection with s's hub.
+// connect dials the echo extension and registers the connection with s's hub
+// (bounded: see registerBounded in lock_server_side_test.go).
 func (ee *echoExtension) connect(t *testing.T, s *Server) {
 	t.Helper()
-	conn, _, err := wslib.Dial(context.Background(), "ws"+strings.TrimPrefix(ee.srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("dial the echo extension: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
-	ws.NewClient(context.Background(), conn, s.hub)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !s.IsExtensionConnected() {
-		if time.Now().After(deadline) {
-			t.Fatal("the hub never registered the echo extension")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	dialExtension(t, ee.srv.URL, s)
 }
 
 // awaitConnectUnlock consumes the unlock_tab frame the P2-3 connection hook

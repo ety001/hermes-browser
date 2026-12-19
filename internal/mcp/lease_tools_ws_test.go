@@ -13,7 +13,6 @@ import (
 
 	wslib "github.com/coder/websocket"
 
-	"github.com/ety001/hermes-browser/internal/ws"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -55,23 +54,11 @@ func startFakeExtension(t *testing.T) *fakeExtension {
 }
 
 // connect dials the fake extension and registers the connection with s's
-// hub as the extension client, so IsExtensionConnected() becomes true.
+// hub as the extension client, so IsExtensionConnected() becomes true
+// (bounded: see registerBounded in lock_server_side_test.go).
 func (fe *fakeExtension) connect(t *testing.T, s *Server) {
 	t.Helper()
-	conn, _, err := wslib.Dial(context.Background(), "ws"+strings.TrimPrefix(fe.srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("dial the fake extension: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
-	ws.NewClient(context.Background(), conn, s.hub)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for !s.IsExtensionConnected() {
-		if time.Now().After(deadline) {
-			t.Fatal("the hub never registered the fake extension")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	dialExtension(t, fe.srv.URL, s)
 }
 
 // awaitConnectUnlock consumes the unlock_tab frame the P2-3 connection hook
