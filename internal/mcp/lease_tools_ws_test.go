@@ -74,6 +74,28 @@ func (fe *fakeExtension) connect(t *testing.T, s *Server) {
 	}
 }
 
+// awaitConnectUnlock consumes the unlock_tab frame the P2-3 connection hook
+// (server.go NewServer) sends exactly once per extension connect
+// (lock_server_side_test.go pins it), so the frame-count assertion below
+// measures only what the input_lease tools themselves put on the wire.
+func (fe *fakeExtension) awaitConnectUnlock(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case frame := <-fe.frames:
+			if strings.Contains(string(frame), `"method":"unlock_tab"`) {
+				return
+			}
+		default:
+			if time.Now().After(deadline) {
+				t.Fatal("the connect hook's unlock_tab frame never arrived")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+}
+
 // TestInputLeaseToolsSendNoWSCommand runs the whole lease cycle with an
 // extension connected — the situation in which a WebSocket command would
 // actually leave the server — and checks that the extension receives no
@@ -84,6 +106,7 @@ func TestInputLeaseToolsSendNoWSCommand(t *testing.T) {
 	fe := startFakeExtension(t)
 	s := newTestServer()
 	fe.connect(t, s)
+	fe.awaitConnectUnlock(t) // consume the connect hook's one unlock_tab
 	if !s.IsExtensionConnected() {
 		t.Fatal("expected the fake extension to be connected for this test")
 	}

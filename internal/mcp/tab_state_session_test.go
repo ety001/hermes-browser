@@ -193,7 +193,7 @@ func (te *tabbedExtension) connect(t *testing.T, s *Server) {
 }
 
 // wireTabIDs reads frames until it has collected n requests of the given
-// method (skipping other methods, e.g. the best-effort lock_tab syncs) and
+// method (skipping other methods, e.g. the connect hook's unlock_tab) and
 // returns their tab_ids in arrival order.
 func wireTabIDs(t *testing.T, frames <-chan ws.Request, method string, n int) []int {
 	t.Helper()

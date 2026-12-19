@@ -111,6 +111,46 @@ func (ee *echoExtension) connect(t *testing.T, s *Server) {
 	}
 }
 
+// awaitConnectUnlock consumes the unlock_tab frame the P2-3 connection hook
+// (server.go NewServer) sends exactly once per extension connect. The stub
+// records each request on two channels — raw bytes and decoded requests —
+// and the hook frame lands on both, so both are drained here; every
+// assertion after this call then only sees the traffic of its own sendCmd /
+// handler calls. (The stub itself never answers unlock_tab, so the hook's
+// goroutine is left waiting on the hub timeout — harmless, best-effort.)
+func (ee *echoExtension) awaitConnectUnlock(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	rawDone, framesDone := false, false
+	for !rawDone || !framesDone {
+		if !rawDone {
+			select {
+			case b := <-ee.raw:
+				var req ws.Request
+				if err := json.Unmarshal(b, &req); err == nil && req.Method == ws.MethodUnlockTab {
+					rawDone = true
+				}
+			default:
+			}
+		}
+		if !framesDone {
+			select {
+			case req := <-ee.frames:
+				if req.Method == ws.MethodUnlockTab {
+					framesDone = true
+				}
+			default:
+			}
+		}
+		if !rawDone || !framesDone {
+			if time.Now().After(deadline) {
+				t.Fatalf("the connect hook's unlock_tab frame never arrived (raw=%v, frames=%v)", rawDone, framesDone)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+}
+
 // TestSendCmdForwardsToHubVerbatim is the P2-1 characterization test: whatever
 // the caller hands to sendCmd must reach the Extension byte-for-byte, and
 // whatever the Extension answers must come back from sendCmd unchanged. The
@@ -121,6 +161,7 @@ func TestSendCmdForwardsToHubVerbatim(t *testing.T) {
 	ee := startEchoExtension(t)
 	s := newTestServer()
 	ee.connect(t, s)
+	ee.awaitConnectUnlock(t) // consume the connect hook's one unlock_tab
 
 	const (
 		method = "unit_test_method"
@@ -270,6 +311,7 @@ func TestSendCmdWireBytesVerbatim(t *testing.T) {
 	e := startEchoExtension(t)
 	s := newTestServer()
 	e.connect(t, s)
+	e.awaitConnectUnlock(t) // consume the connect hook's one unlock_tab
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
