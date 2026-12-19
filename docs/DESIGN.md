@@ -86,11 +86,11 @@ lock_tab 会同时写两处（tools.go:728-757）。语义要点：
 
 | 状态 | 位置 | 并发风险 |
 |------|------|---------|
-| 本会话的 tab lock / lastTab | internal/mcp/server.go（`tabStates map[string]*tabState`，key 为 `sessionID(ctx)`，`""` 为无会话身份调用方的共享项；P2-2） | 已加 mutex：全部经访问器 `lockedTab(sess)` / `setLockedTab(sess, id)` / `lastTab(sess)` / `setLastTab(sess, id)` / `withTabState(sess, fn)` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`）与按会话隔离测试 `internal/mcp/tab_state_session_test.go`。`locked` 与 `last` 均为 0 的条目即删、纯读不建条目，map 有界。与扩展往返交错的状态读写仍不原子（`lock_tab` / `new_tab`；既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
+| 本会话的 tab lock / lastTab | internal/mcp/server.go（`tabStates map[string]*tabState`，key 为 `sessionID(ctx)`，`""` 为无会话身份调用方的共享项；P2-2） | 已加 mutex：全部经访问器 `lockedTab(sess)` / `setLockedTab(sess, id)` / `lastTab(sess)` / `setLastTab(sess, id)` / `withTabState(sess, fn)` 读写，纯内存的读-判定-写原子（server.go）；并发回归测试 `internal/mcp/concurrency_test.go`（`make test-race`）与按会话隔离测试 `internal/mcp/tab_state_session_test.go`；调用点的会话接线由 `internal/mcp/tab_state_callsite_test.go` 守护（非测试代码里每个访问器都必须传所在 handler 自己 ctx 的会话）。`locked` 与 `last` 均为 0 的条目即删、纯读（`lockedTab` / `lastTab` / 不写的 `withTabState` / `getActiveTabID`）不建条目；map 的大小以"曾留下非零 lock 或 last 的会话数"为上界——会话结束不会通知 server，导航过或仍持锁的会话各留一条（约 100 字节，进程重启即清），只读或只用租约工具的会话不留。与扩展往返交错的状态读写仍不原子（`lock_tab` / `new_tab`；既有行为，PLAN-INPUT-LEASE.md P2-3 消除） |
 | `lockedTabID` | extension background.js | 浏览器级单值：多客户端语义 = **后锁者赢**，且一方持锁会劫持另一方全部操作（实测：agent A 锁 Gemini 后，agent B 不带 tab_id 的 execute_js 会被 pin 到 Gemini tab）。Go 侧已按会话隔离后，server 只把本会话的 lock 下发扩展（P2-3 将停止同步） |
 | input lease 当前租约 | internal/lease `Manager`（自有 `mu` + 广播 channel + 可注入时钟，§4.3） | 单条当前租约，互斥由 Manager 自己的锁保证；快照与归属判定在同一临界区内完成（`StatusFor`）；返回给调用方的一律是副本。与 tab lock 互不读写对方状态（租约工具不触碰 `tabStates`） |
 
-结论：**多客户端可以同时接入、只读操作可并行；Go 侧 lock P2-2 起按会话隔离（本会话的锁不再影响其他会话），扩展侧仍是浏览器级单值直到 P2-3 停止同步**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥已落地为 input lease（§4.3）——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。设计全案见 docs/PLAN-INPUT-LEASE.md。
+结论：**多客户端可以同时接入、只读操作可并行；Go 侧 lock P2-2 起按会话隔离（server 解析目标 tab 时不再受其他会话的锁影响），但命令到达扩展后仍受其浏览器级单值 lock 约束——P2-3 停止同步之前，一方持锁期间另一方的命令依旧会被扩展的 resolveLockedTab 改派到锁定的 tab**。多任务共存约束见 docs/OPERATIONS.md §4；前台输入互斥已落地为 input lease（§4.3）——租约与 tab lock 正交：租约管"谁能动前台"，lock 管"操作发往哪个 tab"。设计全案见 docs/PLAN-INPUT-LEASE.md。
 
 ### 4.3 前台输入租约（input lease，P1 已落地）
 
