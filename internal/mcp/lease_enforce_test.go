@@ -31,13 +31,22 @@ package mcp
 //     is machine-parseable (bare or JSON-string values, fixed field order,
 //     explicit "" and 0, 256-rune cap), reaches the writer as ONE Write per
 //     line, and concurrent verdicts never interleave.
+//   - TestFrontendLeaseCallSites — the go/parser guard: checkFrontendLease
+//     is defined once and referenced — as a direct call with the handler's
+//     own ctx and its own tool name, never as a method value — from exactly
+//     the four handlers, with handleNavigate's call after the locked branch
+//     and close_tab's call behind the visibility/mode gate.
 //   - TestFrontendLeaseCloseTabZeroIsTheVisibleTab — `tab_id: 0` closes the
 //     ACTIVE tab in the Extension, so it is a foreground change and passes
 //     the hook for a non-holder, without a visibility round trip.
-//   - TestFrontendLeaseCallSites — the go/parser guard: exactly four
-//     checkFrontendLease calls in non-test code, in the four handlers, with
-//     handleNavigate's call after the locked branch and close_tab's call
-//     behind the visibility/mode gate.
+//   - TestFrontendLeaseCliHeldLeaseGatesMcpSessions — the CLI topology: a
+//     lease held under a lease_id token with no session gates every MCP
+//     session (LEASE_HELD) in advisory and strict.
+//   - TestFrontendLeaseExpiryTurnsTheHolderIntoNobody — a lease that
+//     expires between two calls turns the former holder into LEASE_REQUIRED.
+//   - TestFrontendLeaseOffReadsNoLeaseState — under off no foreground tool
+//     consults the lease (observed through the lease clock, which every
+//     lease entry point reads).
 //   - TestFrontendLeaseStrictConcurrentSessionsNoRace — a rejected session
 //     and a background session hammer the server concurrently under -race.
 //
@@ -60,6 +69,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,6 +77,7 @@ import (
 	"time"
 
 	wslib "github.com/coder/websocket"
+
 	"github.com/ety001/hermes-browser/internal/config"
 	"github.com/ety001/hermes-browser/internal/lease"
 	"github.com/ety001/hermes-browser/internal/ws"
@@ -1271,15 +1282,28 @@ type leaseCallSite struct {
 	call     *ast.CallExpr
 }
 
+// leaseHookToolOfHandler maps each hooked handler to the tool name it must
+// pass to the hook — the handler is the tool.
+var leaseHookToolOfHandler = map[string]string{
+	"handleSwitchTab": "switch_tab",
+	"handleNewTab":    "new_tab",
+	"handleNavigate":  "navigate",
+	"handleCloseTab":  "close_tab",
+}
+
 // TestFrontendLeaseCallSites guards the P2-4 wiring: in non-test code,
-// checkFrontendLease is called from EXACTLY the four handlers — one call
-// each, no fifth call site anywhere — with the structural placement pinned:
+// checkFrontendLease is defined once and referenced from EXACTLY the four
+// handlers — one direct call each, with that handler's own ctx and its own
+// tool name, no fifth reference anywhere (a method value such as
+// `check := s.checkFrontendLease`, a method expression or an alias counts
+// as a reference and is rejected: matching the selector, not only the call,
+// is what closes that bypass) — with the structural placement pinned:
 // handleSwitchTab / handleNewTab call it unconditionally at the top level
 // (after their cheap pre-checks), handleNavigate's call sits AFTER the
-// locked-branch `if locked != 0 { … }` block (the unlocked branch only), and
-// handleCloseTab's call is nested behind the mode/visibility gate if.
+// locked-branch `if locked != 0 { … }` block (the unlocked branch only),
+// and handleCloseTab's call is nested behind the mode/visibility gate if.
 func TestFrontendLeaseCallSites(t *testing.T) {
-	// Repo root: this file lives at <root>/internal/mcp/.
+	// Repo root: this file lies at <root>/internal/mcp/.
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate this test file to find the repo root")
@@ -1288,6 +1312,8 @@ func TestFrontendLeaseCallSites(t *testing.T) {
 
 	fset := token.NewFileSet()
 	var sites []leaseCallSite
+	var offenders []string
+	definitions := 0
 	// FuncDecls of interest, from the SAME parse as the sites: token.Pos
 	// values are only comparable within one parse of a file, so the
 	// structural checks below must reuse these, never re-parse.
@@ -1311,39 +1337,94 @@ func TestFrontendLeaseCallSites(t *testing.T) {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
 		rel := filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
+
+		// Every call's Fun position, so a selector can be told apart as a
+		// call's callee or as a method value / method expression.
+		calls := map[token.Pos]*ast.CallExpr{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				calls[call.Fun.Pos()] = call
+			}
+			return true
+		})
+
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
+			if !ok {
 				continue
 			}
-			if _, want := hookedHandlerNames[fd.Name.Name]; want {
+			if fd.Recv != nil && fd.Name.Name == "checkFrontendLease" {
+				definitions++
+			}
+			if fd.Body == nil {
+				continue
+			}
+			if _, want := leaseHookToolOfHandler[fd.Name.Name]; want {
 				handlerDecls[fd.Name.Name] = fd
 			}
-			for _, stmt := range fd.Body.List {
-				ast.Inspect(stmt, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					sel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok || sel.Sel.Name != "checkFrontendLease" {
-						return true
-					}
-					sites = append(sites, leaseCallSite{
-						file:     rel,
-						funcName: fd.Name.Name,
-						line:     fset.Position(call.Pos()).Line,
-						topStmt:  stmt,
-						call:     call,
-					})
+			ctxParam := contextParamName(fd)
+
+			// The SELECTOR is matched, wherever it appears in the function
+			// body: a direct call becomes a site to pin below; anything
+			// else (method value, method expression, alias) is a reference
+			// the structural checks could not see.
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "checkFrontendLease" {
 					return true
+				}
+				line := fset.Position(sel.Pos()).Line
+				at := fmt.Sprintf("%s:%d (%s)", rel, line, fd.Name.Name)
+				call, isCall := calls[sel.Pos()]
+				if !isCall {
+					offenders = append(offenders, at+": checkFrontendLease used as a method value / method expression — call it directly")
+					return true
+				}
+				idx := topStmtIndex(fd, sel.Pos())
+				var top ast.Stmt
+				if idx >= 0 {
+					top = fd.Body.List[idx]
+				}
+				sites = append(sites, leaseCallSite{
+					file: rel, funcName: fd.Name.Name, line: line, topStmt: top, call: call,
 				})
-			}
+				wantTool, hooked := leaseHookToolOfHandler[fd.Name.Name]
+				if !hooked {
+					offenders = append(offenders, fmt.Sprintf("%s: checkFrontendLease called outside the four hooked handlers (tool name %s)",
+						at, exprText(call.Args[len(call.Args)-1])))
+					return true
+				}
+				if len(call.Args) != 2 {
+					offenders = append(offenders, at+": checkFrontendLease must take (ctx, toolName)")
+					return true
+				}
+				if ctxParam == "" || !isSameIdent(call.Args[0], ctxParam) {
+					offenders = append(offenders, fmt.Sprintf("%s: checkFrontendLease must be given this handler's own ctx (%q), got %s",
+						at, ctxParam, exprText(call.Args[0])))
+				}
+				if lit, ok := call.Args[1].(*ast.BasicLit); !ok || lit.Kind != token.STRING || lit.Value != strconv.Quote(wantTool) {
+					offenders = append(offenders, fmt.Sprintf("%s: handleCloseTab analogue — %s must gate its own tool %q, got %s",
+						at, fd.Name.Name, wantTool, exprText(call.Args[1])))
+				}
+				return true
+			})
 		}
 		return nil
 	})
 	if walkErr != nil {
 		t.Fatalf("walk the repo: %v", walkErr)
+	}
+
+	// The guard on the guard: the hook must exist exactly once as a method,
+	// and the four handlers must all have been seen — otherwise a rename
+	// would leave this test silently checking nothing.
+	if definitions != 1 {
+		t.Errorf("checkFrontendLease is defined %d times as a method in non-test code, want exactly once — update lease_enforce_test.go", definitions)
+	}
+	for fn := range leaseHookToolOfHandler {
+		if handlerDecls[fn] == nil {
+			t.Errorf("handler %s not found in non-test code — update lease_enforce_test.go", fn)
+		}
 	}
 
 	if len(sites) != 4 {
@@ -1355,15 +1436,13 @@ func TestFrontendLeaseCallSites(t *testing.T) {
 	for _, cs := range sites {
 		byFunc[cs.funcName] = append(byFunc[cs.funcName], cs)
 	}
-	for _, fn := range []string{"handleSwitchTab", "handleNewTab", "handleNavigate", "handleCloseTab"} {
+	for fn := range leaseHookToolOfHandler {
 		if len(byFunc[fn]) != 1 {
 			t.Errorf("%s has %d checkFrontendLease call sites, want exactly 1", fn, len(byFunc[fn]))
 		}
 	}
 	for fn := range byFunc {
-		switch fn {
-		case "handleSwitchTab", "handleNewTab", "handleNavigate", "handleCloseTab":
-		default:
+		if _, want := leaseHookToolOfHandler[fn]; !want {
 			t.Errorf("checkFrontendLease called from %s (%s:%d): not one of the four hooked handlers",
 				fn, byFunc[fn][0].file, byFunc[fn][0].line)
 		}
@@ -1417,19 +1496,41 @@ func TestFrontendLeaseCallSites(t *testing.T) {
 
 	// handleCloseTab: the call must be nested behind the mode/visibility
 	// gate — its top-level containing statement is an if, not the
-	// assignment itself.
+	// assignment itself — and that if's condition must be the gate call.
 	for _, cs := range byFunc["handleCloseTab"] {
-		if _, isIf := cs.topStmt.(*ast.IfStmt); !isIf {
+		ifStmt, isIf := cs.topStmt.(*ast.IfStmt)
+		if !isIf {
 			t.Errorf("handleCloseTab: the checkFrontendLease call must be nested behind the mode/visibility gate if (top statement is %T at %s:%d)",
 				cs.topStmt, cs.file, cs.line)
+			continue
 		}
+		gate, ok := ifStmt.Cond.(*ast.CallExpr)
+		sel, isSel := gate.Fun.(*ast.SelectorExpr)
+		if !ok || !isSel || sel.Sel.Name != "closeTabNeedsLeaseCheck" || len(gate.Args) != 2 ||
+			!isSameIdent(gate.Args[0], contextParamName(handlerDecls["handleCloseTab"])) {
+			t.Errorf("handleCloseTab: the hook must sit behind `if s.closeTabNeedsLeaseCheck(ctx, tabID)`, got condition %s at %s:%d",
+				exprText(ifStmt.Cond), cs.file, cs.line)
+		}
+	}
+
+	sort.Strings(offenders)
+	for _, o := range offenders {
+		t.Error(o)
 	}
 }
 
-// hookedHandlerNames are the four handlers the guard expects to hold the
-// hook's four call sites.
-var hookedHandlerNames = map[string]bool{
-	"handleSwitchTab": true, "handleNewTab": true, "handleNavigate": true, "handleCloseTab": true,
+// contextParamName returns the name of fd's context.Context parameter (""
+// when it has none).
+func contextParamName(fd *ast.FuncDecl) string {
+	if fd.Type.Params == nil {
+		return ""
+	}
+	for _, p := range fd.Type.Params.List {
+		if sel, ok := p.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "Context" && len(p.Names) == 1 {
+			return p.Names[0].Name
+		}
+	}
+	return ""
 }
 
 // isLockedNeqZeroIf reports whether stmt is `if locked != 0 { … }`.
@@ -1930,5 +2031,216 @@ func TestFrontendLeaseCloseTabZeroIsTheVisibleTab(t *testing.T) {
 			}
 			expectLogLine(t, "close_tab", lines, want)
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The CLI topology: a token-held, session-less lease (audit)
+// ---------------------------------------------------------------------------
+
+// TestFrontendLeaseCliHeldLeaseGatesMcpSessions is 44.3's real shape: a
+// shell driver holds the lease through the CLI, i.e. under a lease_id token
+// with NO MCP session identity (internal/lease: OwnerSession == ""). An MCP
+// session that then calls a foreground tool is not the holder — the hook
+// has no token to check, only the session — so it must meet the lease as
+// somebody else's: LEASE_HELD in advisory (warning, executed) and in strict
+// (rejected, nothing on the wire). The token itself keeps authorising
+// renew / release / status for whoever presents it (P1 contract, unchanged).
+func TestFrontendLeaseCliHeldLeaseGatesMcpSessions(t *testing.T) {
+	const holder, purpose = "aws-sso-auth", "aws sso renew"
+	for _, mode := range []string{"advisory", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			s, logBuf := leaseEnforceServer(t, mode)
+			ext := startEnforceExtension(t)
+			ext.connect(t, s)
+			// Registered in-process, the way `lease exec` leaves it: no session.
+			l, err := s.leases.Acquire(nil, holder, purpose, "", 300, 0)
+			if err != nil {
+				t.Fatalf("register the CLI lease: %v", err)
+			}
+			caller := leaseSessionCtx(s, "some-mcp-session")
+			// The matrix's four calls, so the advisory rows can spell the
+			// executed tool's own text from offTexts (minted ids 1001/1002).
+			calls := []struct {
+				tool string
+				args map[string]any
+			}{
+				{"switch_tab", map[string]any{"tab_id": float64(77)}},
+				{"navigate", map[string]any{"url": "https://matrix.example/"}},
+				{"new_tab", map[string]any{"url": "https://matrix-new.example/"}},
+				{"close_tab", map[string]any{"tab_id": float64(55)}},
+			}
+			for _, c := range calls {
+				tool, args := c.tool, c.args
+				ext.drain()
+				logBuf.Reset()
+				res, err := callRegisteredTool(s, caller, tool, args)
+				if err != nil {
+					t.Fatalf("%s: %v", tool, err)
+				}
+				held := fmt.Sprintf("holder=%s purpose=%s expires_in_s=300", holder, purpose)
+				wantLog := map[string]string{
+					"mode": mode, "tool": tool, "session": "some-mcp-session",
+					"holder": holder, "purpose": purpose, "expires_in_s": "300",
+				}
+				switch mode {
+				case "strict":
+					expectText(t, tool+" rejection", textOf(res), "Error [LEASE_HELD]: "+held)
+					wantWire := ""
+					if tool == "close_tab" { // the visibility round trip that decides the hook applies
+						wantWire = "list_tabs tab=0"
+					}
+					if got := wireSummary(ext.collect()); got != wantWire {
+						t.Errorf("%s wire = %q, want %q (a CLI-held lease must stop the MCP session)", tool, got, wantWire)
+					}
+					wantLog["verdict"] = "reject"
+				default:
+					expectText(t, tool+" text", textOf(res), offTexts[tool]+"\n\nWarning [LEASE_HELD]: "+held)
+					wantLog["verdict"] = "warn"
+				}
+				expectLogLine(t, mode+"/"+tool, parseLeaseLog(t, logBuf.String()), wantLog)
+			}
+
+			// A session-less caller is not the holder either: an empty
+			// session never matches, even a session-less lease.
+			logBuf.Reset()
+			res, err := callRegisteredTool(s, nil, "switch_tab", map[string]any{"tab_id": float64(77)})
+			if err != nil {
+				t.Fatalf("switch_tab (session-less): %v", err)
+			}
+			held := fmt.Sprintf("holder=%s purpose=%s expires_in_s=300", holder, purpose)
+			if mode == "strict" {
+				expectText(t, "session-less switch_tab", textOf(res), "Error [LEASE_HELD]: "+held)
+			} else {
+				expectText(t, "session-less switch_tab", textOf(res), offTexts["switch_tab"]+"\n\nWarning [LEASE_HELD]: "+held)
+			}
+			lines := parseLeaseLog(t, logBuf.String())
+			expectLogLine(t, "session-less", lines, map[string]string{"tool": "switch_tab", "session": ""})
+
+			// The token still authorises the lease tools for its bearer.
+			status := leaseCall(t, s, caller, "input_lease_status", map[string]any{"lease_id": l.ID})
+			if !strings.Contains(status, `"owner_is_caller":true`) || !strings.Contains(status, `"holder":"`+holder+`"`) {
+				t.Errorf("input_lease_status with the token = %q, want owner_is_caller true", status)
+			}
+			raw := logBuf.String()
+			if len(parseLeaseLog(t, raw)) != 1 {
+				t.Errorf("the lease tools must not log: %q", raw)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Expiry between two calls (audit)
+// ---------------------------------------------------------------------------
+
+// TestFrontendLeaseExpiryTurnsTheHolderIntoNobody: a lease that reaches
+// its expiry between two foreground calls turns the former holder into
+// "nobody holds" at the next call — lazy expiry happens inside the very
+// Status read the hook makes — so the second call is LEASE_REQUIRED, not
+// LEASE_HELD, with expires_in_s=0 in text and log.
+func TestFrontendLeaseExpiryTurnsTheHolderIntoNobody(t *testing.T) {
+	for _, mode := range []string{"advisory", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			s, logBuf := leaseEnforceServer(t, mode)
+			clock := &fakeLeaseClock{t: leaseClockStart}
+			freezeLeaseClock(s, clock.now)
+			ext := startEnforceExtension(t)
+			ext.connect(t, s)
+			holder := leaseSessionCtx(s, "sess-A")
+			leaseCall(t, s, holder, "input_lease_acquire",
+				map[string]any{"holder": "aws-sso", "purpose": "auth", "ttl_s": float64(60)})
+
+			clock.advance(59 * time.Second)
+			logBuf.Reset()
+			res, err := callRegisteredTool(s, holder, "switch_tab", map[string]any{"tab_id": float64(77)})
+			if err != nil {
+				t.Fatalf("switch_tab before expiry: %v", err)
+			}
+			expectText(t, "switch_tab before expiry", textOf(res), offTexts["switch_tab"])
+			if lines := parseLeaseLog(t, logBuf.String()); len(lines) != 0 {
+				t.Errorf("the holder logged %v, want nothing", lines)
+			}
+
+			clock.advance(time.Second) // now == ExpiresAt: expired (R3)
+			logBuf.Reset()
+			res, err = callRegisteredTool(s, holder, "switch_tab", map[string]any{"tab_id": float64(77)})
+			if err != nil {
+				t.Fatalf("switch_tab after expiry: %v", err)
+			}
+			reqdWarn := fmt.Sprintf(leaseWarnFormat, "switch_tab")
+			reqdErr := fmt.Sprintf(leaseRejectReqdTemplate, "switch_tab")
+			if mode == "strict" {
+				expectText(t, "switch_tab after expiry", textOf(res), reqdErr)
+			} else {
+				expectText(t, "switch_tab after expiry", textOf(res), offTexts["switch_tab"]+"\n\n"+reqdWarn)
+			}
+			verdict := "warn"
+			if mode == "strict" {
+				verdict = "reject_required"
+			}
+			expectLogLine(t, "expired", parseLeaseLog(t, logBuf.String()), map[string]string{
+				"mode": mode, "tool": "switch_tab", "session": "sess-A", "verdict": verdict,
+				"holder": "", "purpose": "", "expires_in_s": "0",
+			})
+			status := leaseCall(t, s, holder, "input_lease_status", nil)
+			if !strings.HasPrefix(status, `{"held":false`) {
+				t.Errorf("input_lease_status after expiry = %q, want held false", status)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// off consults nothing (audit)
+// ---------------------------------------------------------------------------
+
+// TestFrontendLeaseOffReadsNoLeaseState pins the "off is byte-for-byte the
+// pre-P2-4 behavior" claim one level deeper than texts and frames: under
+// off no foreground tool READS the lease. Every internal/lease entry point
+// consults the clock (lazy expiry), so a lease clock that counts its reads
+// observes the read; a holder, a non-holder, a locked session and every
+// close_tab shape must leave the counter untouched. The same probe on a
+// strict server does see reads, so the probe is not blind.
+func TestFrontendLeaseOffReadsNoLeaseState(t *testing.T) {
+	shape := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"switch_tab", map[string]any{"tab_id": float64(77)}},
+		{"navigate", map[string]any{"url": "https://off.example/"}},
+		{"new_tab", nil},
+		{"close_tab", map[string]any{"tab_id": float64(55)}}, // the visible tab
+		{"close_tab", map[string]any{"tab_id": float64(0)}},  // tab 0
+		{"close_tab", nil}, // active-tab fallback
+		{"list_tabs", nil}, // control: not a foreground tool either
+	}
+	run := func(t *testing.T, mode string) int {
+		s, _ := leaseEnforceServer(t, mode)
+		ext := startEnforceExtension(t)
+		ext.connect(t, s)
+		holder := leaseSessionCtx(s, "sess-A")
+		leaseCall(t, s, holder, "input_lease_acquire", map[string]any{"holder": "aws-sso", "purpose": "auth"})
+		// A second session under a tab lock, for the locked navigate branch.
+		locked := leaseSessionCtx(s, "sess-L")
+		if _, err := callRegisteredTool(s, locked, "lock_tab", map[string]any{"tab_id": float64(55)}); err != nil {
+			t.Fatalf("lock_tab: %v", err)
+		}
+		reads := 0
+		freezeLeaseClock(s, func() time.Time { reads++; return leaseClockStart })
+		for _, c := range shape {
+			for _, ctx := range []context.Context{holder, leaseSessionCtx(s, "sess-B"), locked, nil} {
+				if _, err := callRegisteredTool(s, ctx, c.tool, c.args); err != nil {
+					t.Fatalf("%s: %v", c.tool, err)
+				}
+			}
+		}
+		return reads
+	}
+	if reads := run(t, "off"); reads != 0 {
+		t.Errorf("under off the foreground tools consulted the lease clock %d times, want 0 (off must not read the lease)", reads)
+	}
+	if reads := run(t, "strict"); reads == 0 {
+		t.Error("the probe is blind: strict read the lease clock 0 times")
 	}
 }
