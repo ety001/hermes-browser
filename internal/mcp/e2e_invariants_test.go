@@ -604,16 +604,26 @@ func TestE2EServerRestartDropsTheLease(t *testing.T) {
 	}
 
 	// The lease is really free: the next driver takes it, and the old
-	// holder is now a non-holder there.
+	// holder is now a non-holder there — to the hook as well, with the
+	// verdict line that says so.
 	clientB := newMCPSession(t, st, "e2e-inv5-B")
 	acq = e2eJSON(t, e2eCall(t, clientB, "input_lease_acquire", map[string]any{"holder": "next-driver"}))
 	if acq["holder"] != "next-driver" {
 		t.Fatalf("the next driver could not take the lease on the restarted server: %v", acq)
 	}
+	logC := captureServerStderr(t)
+	before := st.ext.frameCount()
 	if got, want := e2eText(t, e2eCall(t, clientA, "switch_tab", map[string]any{"tab_id": float64(77)})),
 		"Error [LEASE_HELD]: holder=next-driver purpose= expires_in_s=120"; got != want {
 		t.Errorf("the old holder's switch_tab vs the next driver = %q, want %q", got, want)
 	}
+	assertWire(t, "the old holder's switch_tab on the restarted server", st.ext.framesSince(before))
+	lines := leaseLogLines(t, logC)
+	if len(lines) != 1 {
+		t.Fatalf("the restarted server logged %d [input_lease] line(s) for one rejection, want exactly 1 (%v)", len(lines), lines)
+	}
+	assertLeaseLogLine(t, 0, lines[0], e2eLogWant{"strict", "switch_tab", aSession, "reject", "next-driver", "", 1, 120})
+	logC.stop()
 
 	// Identity: every call A made after the restart carried A's PRE-restart
 	// Mcp-Session-Id — the new instance served an old session, which is why
