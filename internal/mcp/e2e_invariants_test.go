@@ -3,15 +3,20 @@
 // to an existing one, and TestInvariantsP2HaveEndToEndCoverage pins the
 // whole mapping against the actual test functions found in the repo.
 //
-//	I1 → TestE2EStrictNeverRejectsNonForegroundTools (e2e_lease_test.go)
+//	I1 → TestE2EStrictNeverRejectsNonForegroundTools (e2e_lease_test.go: the
+//	     16 read-only / background / lock / status tools) and
+//	     TestE2EStrictRejectionSetIsExactlySection23 (e2e_modes_test.go: the
+//	     non-foreground FORMS of the foreground tools — a locked navigate,
+//	     a locked new_tab, close_tab of a background tab)
 //	I2 → TestE2ELeaseSingleTenantAndExpiry (this file)
 //	I3 → internal/cli's TestE2E*Degraded/DoesNotDegrade family (the CLI on
 //	     the real transport against an old binary, a refused port, 401/403,
 //	     a 5xx and a hanging server)
-//	I4 → TestE2ELeaseDoesNotMoveTabTargeting (this file) plus scenario 1/2
-//	     in e2e_lease_test.go for the lock side of the orthogonality
+//	I4 → TestE2ELeaseDoesNotMoveTabTargeting (this file)
 //	I5 → TestE2EServerRestartDropsTheLease (this file)
-//	I6 → TestE2EConfigWithoutInputLeaseSectionIsForcedOff (this file)
+//	I6 → TestE2EConfigWithoutInputLeaseSectionIsForcedOff (this file: the
+//	     default) and TestE2EStrictRejectionSetIsExactlySection23 (the
+//	     rejection set)
 //	I7 → TestE2EBlockedAcquireNeverWaitsPastMaxWait (this file)
 package mcp_test
 
@@ -68,10 +73,25 @@ func TestE2ELeaseSingleTenantAndExpiry(t *testing.T) {
 			t.Errorf("B's %s = %q, want LEASE_NOT_OWNER naming inv-two", tool, text)
 		}
 	}
+	// A wrong token authorizes nobody — not even the holder's own session (a
+	// presented lease_id is authoritative and replaces the session check,
+	// §3.2): B and A alike are refused, whatever they present.
+	for _, who := range []struct {
+		name   string
+		client *mcpclient.Client
+	}{{"B", clientB}, {"A, the holder's own session", clientA}} {
+		for _, tool := range []string{"input_lease_renew", "input_lease_release"} {
+			text := e2eText(t, e2eCall(t, who.client, tool, map[string]any{"lease_id": "0123456789abcdef0123456789abcdef"}))
+			if !strings.HasPrefix(text, "Error [LEASE_NOT_OWNER]: lease is held by inv-two") {
+				t.Errorf("%s's %s with a wrong lease_id = %q, want LEASE_NOT_OWNER naming inv-two", who.name, tool, text)
+			}
+		}
+	}
 	stt := e2eJSON(t, e2eCall(t, clientA, "input_lease_status", nil))
 	if stt["held"] != true || stt["owner_is_caller"] != true || stt["holder"] != "inv-two" {
 		t.Errorf("holder's status after B's rejected calls = %v, want held by inv-two for the caller", stt)
 	}
+	st.assertDistinctSessions(t, "input_lease_renew", 2)
 
 	// B cannot take it either (R1: at most one lease).
 	text := e2eText(t, e2eCall(t, clientB, "input_lease_acquire", map[string]any{"holder": "inv-two-b"}))
@@ -182,14 +202,20 @@ func TestE2ELeaseSingleTenantAndExpiry(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestE2ELeaseDoesNotMoveTabTargeting: a locked session's get_content hits
-// the same tab before and after it acquires the lease, and lock_tab /
-// unlock_tab leave input_lease_status untouched (both directions of the
-// orthogonality, §2.2 / I4).
+// the same tab before the lease, while it is held, and after it is
+// released; and lock_tab / unlock_tab leave input_lease_status untouched
+// both ways (the two directions of the orthogonality, §2.2 / I4).
 func TestE2ELeaseDoesNotMoveTabTargeting(t *testing.T) {
 	st := newLeaseStack(t, "off")
 	client := newMCPSession(t, st, "e2e-inv4")
 
 	e2eCall(t, client, "lock_tab", map[string]any{"tab_id": float64(33)})
+	// The lock did not create a lease.
+	stt := e2eJSON(t, e2eCall(t, client, "input_lease_status", nil))
+	if stt["held"] != false {
+		t.Errorf("status right after lock_tab = %v, want held=false (a lock is not a lease)", stt)
+	}
+
 	before := st.ext.frameCount()
 	text := e2eText(t, e2eCall(t, client, "get_content", nil))
 	if got, want := text, "e2e content of tab 33"; got != want {
@@ -211,57 +237,117 @@ func TestE2ELeaseDoesNotMoveTabTargeting(t *testing.T) {
 		t.Errorf("get_content after acquiring hit %v, want [33]", targets)
 	}
 
+	// Re-locking and unlocking while holding the lease: the lease is
+	// untouched (held, still the caller's) and so is the targeting.
+	e2eCall(t, client, "lock_tab", map[string]any{"tab_id": float64(33)})
 	e2eCall(t, client, "unlock_tab", nil)
-	stt := e2eJSON(t, e2eCall(t, client, "input_lease_status", nil))
+	stt = e2eJSON(t, e2eCall(t, client, "input_lease_status", nil))
 	if stt["held"] != true || stt["owner_is_caller"] != true || stt["holder"] != "inv-four" {
 		t.Errorf("status after unlock_tab = %v, want still held by the caller (the lock must not touch the lease)", stt)
 	}
+	e2eCall(t, client, "lock_tab", map[string]any{"tab_id": float64(33)})
 
 	e2eCall(t, client, "input_lease_release", nil)
 	stt = e2eJSON(t, e2eCall(t, client, "input_lease_status", nil))
 	if stt["held"] != false {
 		t.Errorf("status after release = %v, want held=false", stt)
 	}
+	before = st.ext.frameCount()
+	text = e2eText(t, e2eCall(t, client, "get_content", nil))
+	if got, want := text, "e2e content of tab 33"; got != want {
+		t.Errorf("get_content after releasing = %q, want %q (releasing must not move targeting either)", got, want)
+	}
+	targets = frameTabIDs(st.ext.framesSince(before), "get_content")
+	if len(targets) != 1 || targets[0] != 33 {
+		t.Errorf("get_content after releasing hit %v, want [33]", targets)
+	}
+	st.assertDistinctSessions(t, "get_content", 1)
 }
 
 // ---------------------------------------------------------------------------
-// I5 — a server restart drops the lease
+// I5 — a server restart drops the lease, and the holder can tell
 // ---------------------------------------------------------------------------
 
 // TestE2EServerRestartDropsTheLease: the lease lives in the server process.
-// Take one on instance 1, stop it, start a same-config instance 2 (its own
-// hub and extension) and both the MCP status and the CLI's status report a
-// free lease there.
+// Instance 1 holds a lease for an MCP session and (by adopted token) for the
+// CLI; restart() replaces everything behind the listener — hub, MCP server
+// with its lease Manager, HTTP handler — with a fresh instance at the same
+// bind address, and the (same) extension reconnects to it. Then:
+//
+//   - the old holder's session, still talking to the same URL, sees the
+//     loss through every read it has: status says free and not its own,
+//     renew and release answer LEASE_NOT_OWNER "no lease is currently held";
+//   - the CLI face, with the same config file, sees the same world: `lease
+//     status` prints held: false, and `release` on the pre-restart token is
+//     refused as LEASE_NOT_OWNER (the dead token file is dropped);
+//   - the lease is really free: a new session takes it, and the old holder
+//     is a non-holder on the restarted instance.
 func TestE2EServerRestartDropsTheLease(t *testing.T) {
 	e2eHome(t)
-	st1 := newLeaseStack(t, "strict")
-	clientA := newMCPSession(t, st1, "e2e-inv5-A")
-	e2eJSON(t, e2eCall(t, clientA, "input_lease_acquire", map[string]any{"holder": "inv-five"}))
-
+	st := newLeaseStack(t, "strict")
+	clientA := newMCPSession(t, st, "e2e-inv5-A")
+	acq := e2eJSON(t, e2eCall(t, clientA, "input_lease_acquire", map[string]any{"holder": "inv-five"}))
+	leaseID, _ := acq["lease_id"].(string)
+	if leaseID == "" {
+		t.Fatalf("acquire returned no lease_id: %v", acq)
+	}
+	// The CLI joins by token (§3.2's mixed flow) and sees the held lease.
+	if res := st.runCLI(t, "adopt", "--holder", "inv-five", "--lease-id", leaseID); res.code != 0 {
+		t.Fatalf("CLI adopt before the restart = exit %d, stderr %q", res.code, res.stderr)
+	}
+	if res := st.runCLI(t, "status"); res.code != 0 || !strings.Contains(res.stdout, "held: true") {
+		t.Fatalf("CLI status before the restart = exit %d, stdout %q, want held: true", res.code, res.stdout)
+	}
 	stt := e2eJSON(t, e2eCall(t, clientA, "input_lease_status", nil))
-	if stt["held"] != true {
-		t.Fatalf("status on instance 1 = %v, want held", stt)
+	if stt["held"] != true || stt["owner_is_caller"] != true {
+		t.Fatalf("status on instance 1 = %v, want held by the caller", stt)
 	}
 
-	// "Restart": stop instance 1's HTTP endpoint and drop its extension, then
-	// start a same-config instance 2 with fresh state. Close A's session
-	// first so its cleanup DELETE does not hit the already-stopped endpoint.
-	_ = clientA.Close()
-	st1.ts.Close()
-	st1.ext.dropConn()
-	st1.waitExtGone(t)
+	st.restart(t)
 
-	st2 := newLeaseStack(t, "strict")
-	clientB := newMCPSession(t, st2, "e2e-inv5-B")
-	stt = e2eJSON(t, e2eCall(t, clientB, "input_lease_status", nil))
-	if stt["held"] != false || stt["holder"] != "" {
-		t.Errorf("status on the restarted server = %v, want held=false with no holder", stt)
+	// The old holder perceives the loss — same URL, same client session,
+	// new instance behind it.
+	stt = e2eJSON(t, e2eCall(t, clientA, "input_lease_status", nil))
+	if stt["held"] != false || stt["holder"] != "" || stt["owner_is_caller"] != false {
+		t.Errorf("the old holder's status on the restarted server = %v, want held=false, no holder, not the caller's", stt)
 	}
-	// And the CLI sees the same world (its config points at instance 2's
-	// address, so this exercises the CLI's own load → dial → status path).
-	res := st2.runCLI(t, "status")
-	if res.code != 0 || !strings.Contains(res.stdout, "held: false") {
+	for _, tool := range []string{"input_lease_renew", "input_lease_release"} {
+		if got, want := e2eText(t, e2eCall(t, clientA, tool, nil)), "Error [LEASE_NOT_OWNER]: no lease is currently held"; got != want {
+			t.Errorf("the old holder's %s on the restarted server = %q, want %q", tool, got, want)
+		}
+	}
+	// The CLI sees the same world through the same config file (its own
+	// load → dial → status path).
+	if res := st.runCLI(t, "status"); res.code != 0 || !strings.Contains(res.stdout, "held: false") {
 		t.Errorf("CLI status after the restart = exit %d, stdout %q, want held: false", res.code, res.stdout)
+	}
+	// The token the CLI adopted before the restart is dead: release is
+	// refused and the stale file is dropped.
+	res := st.runCLI(t, "release", "--holder", "inv-five")
+	if want := "Error [LEASE_NOT_OWNER]: no lease is currently held\n"; res.code != 1 || res.stderr != want {
+		t.Errorf("CLI release with the pre-restart token = exit %d, stderr %q, want exit 1 and %q", res.code, res.stderr, want)
+	}
+	if tokenFileExists(t, tokenFileFor(t, "inv-five")) {
+		t.Error("release on a dead token left the token file behind")
+	}
+
+	// The lease is really free: the next driver takes it, and the old
+	// holder is now a non-holder there.
+	clientB := newMCPSession(t, st, "e2e-inv5-B")
+	acq = e2eJSON(t, e2eCall(t, clientB, "input_lease_acquire", map[string]any{"holder": "next-driver"}))
+	if acq["holder"] != "next-driver" {
+		t.Fatalf("the next driver could not take the lease on the restarted server: %v", acq)
+	}
+	if got, want := e2eText(t, e2eCall(t, clientA, "switch_tab", map[string]any{"tab_id": float64(77)})),
+		"Error [LEASE_HELD]: holder=next-driver purpose= expires_in_s=120"; got != want {
+		t.Errorf("the old holder's switch_tab vs the next driver = %q, want %q", got, want)
+	}
+	aSession := st.onlySessionOf(t, "input_lease_renew", "the old holder's renew calls")
+	if ids := st.sessionIDsOf("input_lease_acquire"); len(ids) != 2 || ids[""] || !ids[aSession] {
+		t.Errorf("the acquires rode on sessions %v, want A's %q and B's", ids, aSession)
+	}
+	if st.ext.connectionCount() < 2 {
+		t.Errorf("the extension saw %d connection(s), want >=2 (it reconnected to the new instance)", st.ext.connectionCount())
 	}
 }
 
@@ -272,10 +358,13 @@ func TestE2EServerRestartDropsTheLease(t *testing.T) {
 // TestE2EConfigWithoutInputLeaseSectionIsForcedOff loads the server's config
 // the real way (config.LoadFrom over a file WITHOUT an input_lease section,
 // as every pre-P1 deploy.yaml looks), asserts the loader's default mode is
-// off, and proves the enforcement is inert end to end: a non-holder's
-// switch_tab executes byte-for-byte like off and not one [input_lease] line
-// reaches the server's stderr, while the lease tools themselves still work.
+// off, and proves the enforcement is inert end to end: while ANOTHER session
+// holds the lease, every foreground form of §2.3 executes for the non-holder
+// byte-for-byte like off — the off text, the off wire, no visibility round
+// trip — and not one [input_lease] line reaches the server's stderr, while
+// the lease tools themselves still work.
 func TestE2EConfigWithoutInputLeaseSectionIsForcedOff(t *testing.T) {
+	clearLeaseEnv(t) // an exported HB_INPUT_LEASE_MODE would flip the default under test
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	yaml := fmt.Sprintf("token: %q\nserver:\n  http:\n    bind: %q\n", e2eToken, "127.0.0.1:1")
 	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
@@ -296,16 +385,28 @@ func TestE2EConfigWithoutInputLeaseSectionIsForcedOff(t *testing.T) {
 
 	// A holds the lease (the tools exist and work), B does not.
 	e2eJSON(t, e2eCall(t, clientA, "input_lease_acquire", map[string]any{"holder": "inv-six"}))
-	before := st.ext.frameCount()
-	text := e2eText(t, e2eCall(t, clientB, "switch_tab", map[string]any{"tab_id": float64(77)}))
-	if got, want := text, switchTabOffText; got != want {
-		t.Errorf("switch_tab under a config without input_lease = %q, want the byte-for-byte off text %q", got, want)
-	}
-	if got := frameTabIDs(st.ext.framesSince(before), "switch_tab"); len(got) != 1 || got[0] != 77 {
-		t.Errorf("switch_tab frames = %v, want [77] (executed)", got)
+	for _, f := range e2eFGForms() {
+		before := st.ext.frameCount()
+		text := e2eText(t, e2eCall(t, clientB, f.tool, f.args))
+		ok := strings.HasPrefix(text, f.text)
+		if !f.prefix {
+			ok = text == f.text
+		}
+		if !ok {
+			t.Errorf("%s under a config without input_lease = %q, want the byte-for-byte off text %q", f.name, text, f.text)
+		}
+		if strings.Contains(text, "LEASE_HELD") || strings.Contains(text, "LEASE_REQUIRED") {
+			t.Errorf("%s under a config without input_lease carries a lease verdict: %q", f.name, text)
+		}
+		assertWire(t, f.name, st.ext.framesSince(before), f.offFrames...)
 	}
 	if lines := leaseLogLines(t, logC); len(lines) != 0 {
 		t.Errorf("the default-off config logged %v, want zero [input_lease] lines", lines)
+	}
+	aSession := st.onlySessionOf(t, "input_lease_acquire", "A's acquire")
+	bSession := st.onlySessionOf(t, "switch_tab", "B's switch_tab")
+	if aSession == bSession {
+		t.Fatalf("holder and caller rode on the same session %q", aSession)
 	}
 	logC.stop()
 }
@@ -347,6 +448,7 @@ func TestE2EBlockedAcquireNeverWaitsPastMaxWait(t *testing.T) {
 		if elapsed < 2500*time.Millisecond {
 			t.Errorf("the blocked acquire returned after %v, want ~max_wait_s (it must really have waited)", elapsed)
 		}
+		st.assertDistinctSessions(t, "input_lease_acquire", 2)
 	})
 
 	t.Run("wake-on-release", func(t *testing.T) {
@@ -362,6 +464,7 @@ func TestE2EBlockedAcquireNeverWaitsPastMaxWait(t *testing.T) {
 			elapsed time.Duration
 		}
 		out := make(chan outcome, 1)
+		acquiresBefore := st.arrivals("input_lease_acquire")
 		go func() {
 			started := time.Now()
 			req := map[string]any{"holder": "waiter", "wait_s": float64(2)}
@@ -381,7 +484,17 @@ func TestE2EBlockedAcquireNeverWaitsPastMaxWait(t *testing.T) {
 			}
 			out <- outcome{text: strings.Join(parts, "\n"), elapsed: time.Since(started)}
 		}()
-		time.Sleep(300 * time.Millisecond) // let the waiter reach its blocking wait
+		// Release only once the waiter's acquire has REACHED the server (the
+		// arrival log, not a fixed sleep) — then a short grace for the
+		// handler to park in its wait.
+		deadline := time.Now().Add(5 * time.Second)
+		for st.arrivals("input_lease_acquire") == acquiresBefore {
+			if time.Now().After(deadline) {
+				t.Fatal("the waiter's acquire never reached the server")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(150 * time.Millisecond)
 		e2eCall(t, clientA, "input_lease_release", nil)
 
 		select {
@@ -396,9 +509,13 @@ func TestE2EBlockedAcquireNeverWaitsPastMaxWait(t *testing.T) {
 			if o.elapsed >= 2*time.Second {
 				t.Errorf("the waiter took %v, want it woken by the release well before its 2s wait_s", o.elapsed)
 			}
+			if o.elapsed < 150*time.Millisecond {
+				t.Errorf("the waiter took %v: it cannot have been parked before the release", o.elapsed)
+			}
 		case <-time.After(15 * time.Second):
 			t.Fatal("the waiter never returned")
 		}
+		st.assertDistinctSessions(t, "input_lease_acquire", 2)
 	})
 }
 
@@ -421,13 +538,32 @@ func callToolReq(name string, args map[string]any) mcplib.CallToolRequest {
 // degradation paths). TestInvariantsP2HaveEndToEndCoverage fails if any
 // referenced function does not exist, so renaming or deleting a piece of
 // evidence breaks the table loudly instead of rotting silently.
+//
+// What each row really proves, end to end (the row is only as honest as
+// this): I1 — under strict, every registered tool that is not a foreground
+// form executes for a non-holder and logs nothing; I2 — a second session
+// gets LEASE_HELD / LEASE_NOT_OWNER (with or without a token), a ttl_s=10
+// lease really expires, exactly one of two concurrent acquires wins; I3 —
+// the CLI face degrades on exactly the two "unavailable" shapes and on
+// nothing else, over the real transport (the MCP face sees the same
+// mcp-go -32602 / connection error on the same HTTP path; what an MCP
+// driver DOES with it is the drivers' code, P1.5); I4 — targeting is the
+// same before / during / after a lease, and lock_tab / unlock_tab leave the
+// lease alone; I5 — after a restart at the same address the old holder's
+// status / renew / release and the CLI's status / release all report the
+// loss, and the lease is free for the next driver; I6 — a file without an
+// input_lease section loads mode=off and every foreground form is inert
+// (off text, off wire, zero log lines), and in strict exactly the six
+// foreground forms are rejected while everything else is not; I7 — a
+// blocked acquire returns within max_wait_s + margin and a release wakes a
+// waiter early.
 var invariantsP2Rows = []struct {
 	invariant string
 	// dir is relative to this package's directory.
 	dir   string
 	tests []string
 }{
-	{"I1", ".", []string{"TestE2EStrictNeverRejectsNonForegroundTools"}},
+	{"I1", ".", []string{"TestE2EStrictNeverRejectsNonForegroundTools", "TestE2EStrictRejectionSetIsExactlySection23"}},
 	{"I2", ".", []string{"TestE2ELeaseSingleTenantAndExpiry"}},
 	{"I3", "../cli", []string{
 		"TestE2EOldBinaryDegrades",
@@ -437,9 +573,9 @@ var invariantsP2Rows = []struct {
 		"TestE2EServerErrorDoesNotDegrade",
 		"TestE2EHTTPTimeoutDoesNotDegrade",
 	}},
-	{"I4", ".", []string{"TestE2ELeaseDoesNotMoveTabTargeting", "TestE2ETwoSessionsLockDifferentTabsConcurrently"}},
+	{"I4", ".", []string{"TestE2ELeaseDoesNotMoveTabTargeting"}},
 	{"I5", ".", []string{"TestE2EServerRestartDropsTheLease"}},
-	{"I6", ".", []string{"TestE2EConfigWithoutInputLeaseSectionIsForcedOff"}},
+	{"I6", ".", []string{"TestE2EConfigWithoutInputLeaseSectionIsForcedOff", "TestE2EStrictRejectionSetIsExactlySection23"}},
 	{"I7", ".", []string{"TestE2EBlockedAcquireNeverWaitsPastMaxWait"}},
 }
 

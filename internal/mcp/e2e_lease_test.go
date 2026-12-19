@@ -35,15 +35,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	wslib "github.com/coder/websocket"
-
 	"github.com/ety001/hermes-browser/internal/auth"
 	"github.com/ety001/hermes-browser/internal/cli"
 	"github.com/ety001/hermes-browser/internal/config"
@@ -52,6 +53,7 @@ import (
 	mcpclient "github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 // ---------------------------------------------------------------------------
@@ -64,13 +66,16 @@ import (
 // recording) and answers like the real one closely enough to pin behavior:
 //
 //   - list_tabs answers with a mutable tab list (55 active, 77 background),
+//     or an error status on demand (setListTabsError),
 //   - new_tab mints tab ids from 1001 and activates the new tab,
 //   - lock_tab reports the tab it locked (requested, else the active one),
 //   - get_content answers with a string naming the tab it was routed to,
 //   - screenshot answers with a tiny base64 image,
 //   - everything else gets the echo map,
-//   - a tab registered via removeTab answers TAB_CLOSED for any command
-//     routed to it ("the extension made the tab disappear").
+//   - a tab removed via removeTab / vanishTab is gone from list_tabs and
+//     answers TAB_CLOSED (or the given code) for any command routed to it;
+//     a tab broken via breakTab is still listed but answers the given code
+//     ("the extension made the tab disappear" / "this tab is failing").
 //
 // dropConn closes the current connection so a test can drive the extension
 // (re)connect flow against the same server.
@@ -79,11 +84,15 @@ type e2eExt struct {
 
 	mu     sync.Mutex
 	tabs   []map[string]any
-	closed map[float64]bool
+	gone   map[float64]string // tab id → error code every command routed to it answers (and it is not in list_tabs)
+	broken map[float64]string // tab id → error code every command routed to it answers (still in list_tabs)
 	minted float64
 	conns  int
 	gen    int                // connection generation, for clearReadCancel
 	cancel context.CancelFunc // read-context cancel of the current conn
+	// listTabsErr makes list_tabs answer an error status — "the verifier is
+	// down" while a command's tab is gone.
+	listTabsErr bool
 
 	framesMu sync.Mutex
 	frames   []ws.Request
@@ -96,7 +105,8 @@ func startE2EExt(t *testing.T) *e2eExt {
 			{"id": float64(55), "active": true, "title": "Visible", "url": "https://visible.example/"},
 			{"id": float64(77), "active": false, "title": "Background", "url": "https://background.example/"},
 		},
-		closed: map[float64]bool{},
+		gone:   map[float64]string{},
+		broken: map[float64]string{},
 		minted: 1000,
 	}
 	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,9 +192,15 @@ func (e *e2eExt) connectionCount() int {
 	return e.conns
 }
 
-// addTab / removeTab mutate the stub's world. removeTab both drops the tab
-// from the list_tabs answer and marks it closed so commands routed to it
-// answer TAB_CLOSED — "the extension made the tab disappear".
+// addTab / removeTab / vanishTab / breakTab mutate the stub's world.
+//
+// removeTab makes the tab disappear the way this stub always did: it is
+// dropped from list_tabs and answers TAB_CLOSED for anything routed to it.
+// vanishTab does the same with any other error code (TAB_NOT_FOUND is the
+// protocol-level "no such tab" verdict the server releases on without a
+// round trip). breakTab keeps the tab listed but makes every command routed
+// to it fail with code — the "tab is still there, this command failed" case
+// that must NOT release the lock.
 func (e *e2eExt) addTab(id float64, active bool, title, url string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -192,9 +208,13 @@ func (e *e2eExt) addTab(id float64, active bool, title, url string) {
 }
 
 func (e *e2eExt) removeTab(id float64) {
+	e.vanishTab(id, ws.ErrCodeTabClosed)
+}
+
+func (e *e2eExt) vanishTab(id float64, code string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.closed[id] = true
+	e.gone[id] = code
 	for i, tab := range e.tabs {
 		if tab["id"].(float64) == id {
 			e.tabs = append(e.tabs[:i], e.tabs[i+1:]...)
@@ -203,19 +223,49 @@ func (e *e2eExt) removeTab(id float64) {
 	}
 }
 
-// answer builds the response for one request. The TAB_CLOSED override is
-// checked first: a command routed to a closed tab fails like it would
-// against the real extension.
+func (e *e2eExt) breakTab(id float64, code string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.broken[id] = code
+}
+
+func (e *e2eExt) repairTab(id float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.broken, id)
+}
+
+// setListTabsError makes list_tabs answer an error status (on) or the tab
+// list again (off).
+func (e *e2eExt) setListTabsError(on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.listTabsErr = on
+}
+
+// answer builds the response for one request. The per-tab error overrides
+// are checked first: a command routed to a vanished or broken tab fails like
+// it would against the real extension.
 func (e *e2eExt) answer(req ws.Request) ws.Response {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if req.TabID > 0 && e.closed[float64(req.TabID)] {
-		return ws.Response{ID: req.ID, Status: "error", Code: ws.ErrCodeTabClosed,
-			Error: fmt.Sprintf("Tab %d is gone", req.TabID)}
+	if req.TabID > 0 {
+		if code, ok := e.broken[float64(req.TabID)]; ok {
+			return ws.Response{ID: req.ID, Status: "error", Code: code,
+				Error: fmt.Sprintf("Tab %d is not answering", req.TabID)}
+		}
+		if code, ok := e.gone[float64(req.TabID)]; ok {
+			return ws.Response{ID: req.ID, Status: "error", Code: code,
+				Error: fmt.Sprintf("Tab %d is gone", req.TabID)}
+		}
 	}
 	answer := ws.Response{ID: req.ID, Status: "success"}
 	switch req.Method {
 	case ws.MethodListTabs:
+		if e.listTabsErr {
+			return ws.Response{ID: req.ID, Status: "error", Code: ws.ErrCodeTimeout,
+				Error: "list_tabs is down"}
+		}
 		list := make([]any, len(e.tabs))
 		for i, tab := range e.tabs {
 			list[i] = tab
@@ -269,11 +319,25 @@ func (e *e2eExt) activeID() float64 {
 // wireMethods renders frames as "method tab=N" in arrival order, what the
 // wire assertions compare against.
 func wireMethods(frames []ws.Request) string {
+	return strings.Join(wireList(frames), " ")
+}
+
+// wireList renders each frame as "method tab=N", in arrival order.
+func wireList(frames []ws.Request) []string {
 	parts := make([]string, 0, len(frames))
 	for _, f := range frames {
 		parts = append(parts, fmt.Sprintf("%s tab=%d", f.Method, f.TabID))
 	}
-	return strings.Join(parts, " ")
+	return parts
+}
+
+// assertWire fails unless frames is exactly want ("method tab=N" entries, in
+// order) — count, method, tab and order all pinned.
+func assertWire(t *testing.T, what string, frames []ws.Request, want ...string) {
+	t.Helper()
+	if got := wireList(frames); !slices.Equal(got, want) {
+		t.Errorf("%s: wire = %v, want exactly %v", what, got, want)
+	}
 }
 
 // frameTabIDs returns the tab ids of every frame of the given method, in
@@ -286,6 +350,25 @@ func frameTabIDs(frames []ws.Request, method string) []int {
 		}
 	}
 	return out
+}
+
+// mintedTabID extracts the "(new tab N)" id a navigate text reports.
+func mintedTabID(t *testing.T, text string) int {
+	t.Helper()
+	i := strings.Index(text, "(new tab ")
+	if i < 0 {
+		t.Fatalf("navigate text %q does not report a new tab id", text)
+	}
+	rest := text[i+len("(new tab "):]
+	j := strings.Index(rest, ")")
+	if j < 0 {
+		t.Fatalf("navigate text %q does not report a new tab id", text)
+	}
+	id, err := strconv.Atoi(rest[:j])
+	if err != nil {
+		t.Fatalf("parsing tab id from %q: %v", text, err)
+	}
+	return id
 }
 
 func sameTabIDSet(t *testing.T, what string, got, want []int) {
@@ -316,7 +399,8 @@ type leaseReq struct {
 	status  int
 }
 
-// leaseStack is one full production-shaped deployment under test.
+// leaseStack is one full production-shaped deployment under test: a real
+// MCP server behind the production Streamable HTTP wiring on one listener.
 type leaseStack struct {
 	ext     *e2eExt
 	hub     *ws.Hub
@@ -325,8 +409,17 @@ type leaseStack struct {
 	cfg     *config.Config
 	cfgPath string // config file for the CLI (token + bind)
 
+	// handler is the instance currently serving /mcp. restart() swaps it
+	// (with hub and srv) for a fresh one behind the same listener; the
+	// serving goroutines read it, hence the atomic pointer.
+	handler atomic.Pointer[server.StreamableHTTPServer]
+
 	mu   sync.Mutex
 	reqs []leaseReq
+	// arrived counts tools/call requests per tool at ARRIVAL (before the
+	// handler runs), so a test can wait for a call it knows will block —
+	// reqs only records a request once it has completed.
+	arrived map[string]int
 }
 
 // newLeaseStack builds the stack with config.DefaultConfig() and the given
@@ -339,21 +432,38 @@ func newLeaseStack(t *testing.T, mode string) *leaseStack {
 	return newLeaseStackWithConfig(t, cfg)
 }
 
+// clearLeaseEnv blanks every HB_* variable and HERMES_BROWSER_CONFIG for the
+// test. config.LoadFrom applies them over the file, so an exported
+// HB_SERVER_HTTP_BIND / HB_TOKEN would send the CLI at another server and
+// HB_INPUT_LEASE_MODE would flip the mode under test; an empty value is
+// "unset" to the config package. The CLI tests in internal/cli do the same.
+func clearLeaseEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "HB_") || k == "HERMES_BROWSER_CONFIG" {
+			t.Setenv(k, "")
+		}
+	}
+}
+
 func newLeaseStackWithConfig(t *testing.T, cfg *config.Config) *leaseStack {
 	t.Helper()
-	st := &leaseStack{cfg: cfg}
+	clearLeaseEnv(t)
+	st := &leaseStack{cfg: cfg, arrived: map[string]int{}}
 
-	// The hub is created here and handed to mcp.NewServer so the test can
-	// attach the fake extension through the real ws.NewClient registration
-	// path — the same thing the production /ws endpoint does after auth.
-	st.hub = ws.NewHub(cfg)
-	st.srv = mcp.NewServer(cfg, st.hub)
+	// boot builds the instance behind the listener: the hub is created
+	// here and handed to mcp.NewServer so the test can attach the fake
+	// extension through the real ws.NewClient registration path — the same
+	// thing the production /ws endpoint does after auth. The handler is
+	// the production wiring (mcp.NewStreamableHTTPHandler).
+	st.boot()
 
-	handler := mcp.NewStreamableHTTPHandler(st.srv) // the production wiring
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", st.recording(auth.HTTPMiddleware(handler, e2eToken)))
+	mux.Handle("/mcp", st.recording(auth.HTTPMiddleware(st, e2eToken)))
 	st.ts = httptest.NewServer(mux)
 	t.Cleanup(st.ts.Close)
+	t.Cleanup(func() { _ = st.handler.Load().Shutdown(context.Background()) })
 
 	host, port, err := splitHostPort(st.ts.Listener.Addr().String())
 	if err != nil {
@@ -364,6 +474,35 @@ func newLeaseStackWithConfig(t *testing.T, cfg *config.Config) *leaseStack {
 	st.ext = startE2EExt(t)
 	st.connectExt(t)
 	return st
+}
+
+// boot builds a fresh instance (hub + MCP server with its own lease Manager
+// + production HTTP handler) and makes it the one serving /mcp.
+func (st *leaseStack) boot() {
+	st.hub = ws.NewHub(st.cfg)
+	st.srv = mcp.NewServer(st.cfg, st.hub)
+	st.handler.Store(mcp.NewStreamableHTTPHandler(st.srv))
+}
+
+// ServeHTTP hands /mcp to the current instance.
+func (st *leaseStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	st.handler.Load().ServeHTTP(w, r)
+}
+
+// restart models a server process restart at the same bind address: the
+// extension connection drops, the whole instance behind the listener — hub,
+// MCP server, its lease Manager, the HTTP handler — is replaced by a fresh
+// one, and the (same) extension reconnects to it. Client URLs and the CLI's
+// config file stay valid, exactly as for a real restart; only the transport
+// connection reset is not reproduced (that is the client's concern, not the
+// lease's).
+func (st *leaseStack) restart(t *testing.T) {
+	t.Helper()
+	st.ext.dropConn()
+	st.waitExtGone(t)
+	_ = st.handler.Load().Shutdown(context.Background()) // stops the old instance's session sweeper
+	st.boot()
+	st.connectExt(t)
 }
 
 func splitHostPort(addr string) (string, string, error) {
@@ -388,18 +527,25 @@ func writeE2EConfig(t *testing.T, token, bind string) string {
 }
 
 // recording logs every /mcp request (method, session header, tool name,
-// response status) before handing it on unchanged.
+// response status) before handing it on unchanged. tools/call requests are
+// counted at arrival too (see leaseStack.arrived).
 func (st *leaseStack) recording(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		r.Body = io.NopCloser(bytes.NewReader(body))
+		tool := e2eToolCalled(body)
+		if tool != "" {
+			st.mu.Lock()
+			st.arrived[tool]++
+			st.mu.Unlock()
+		}
 		next.ServeHTTP(rec, r)
 		st.mu.Lock()
 		st.reqs = append(st.reqs, leaseReq{
 			verb:    r.Method,
 			session: r.Header.Get("Mcp-Session-Id"),
-			tool:    e2eToolCalled(body),
+			tool:    tool,
 			status:  rec.status,
 		})
 		st.mu.Unlock()
@@ -446,8 +592,55 @@ func (st *leaseStack) toolReqs(tool string) []leaseReq {
 	return out
 }
 
+// arrivals reports how many tools/call requests naming tool have reached the
+// server so far — completed or still being served.
+func (st *leaseStack) arrivals(tool string) int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.arrived[tool]
+}
+
+// sessionIDsOf returns the distinct Mcp-Session-Id values the recorded
+// tools/call requests of one tool carried ("" included when a call went out
+// without one).
+func (st *leaseStack) sessionIDsOf(tool string) map[string]bool {
+	ids := map[string]bool{}
+	for _, r := range st.toolReqs(tool) {
+		ids[r.session] = true
+	}
+	return ids
+}
+
+// assertDistinctSessions fails unless the recorded calls of tool carried
+// exactly n session ids, none of them empty — the proof that n clients really
+// were n separate MCP sessions on the wire.
+func (st *leaseStack) assertDistinctSessions(t *testing.T, tool string, n int) {
+	t.Helper()
+	ids := st.sessionIDsOf(tool)
+	if ids[""] || len(ids) != n {
+		t.Errorf("the %s calls carried %d distinct Mcp-Session-Id values %v (empty included: %v), want %d non-empty ones", tool, len(ids), ids, ids[""], n)
+	}
+}
+
+// onlySessionOf returns the single Mcp-Session-Id every recorded call of
+// tool carried; what names the caller in the failure message.
+func (st *leaseStack) onlySessionOf(t *testing.T, tool, what string) string {
+	t.Helper()
+	ids := st.sessionIDsOf(tool)
+	if len(ids) != 1 || ids[""] {
+		t.Fatalf("%s: the %s calls carried session ids %v, want exactly one non-empty id", what, tool, ids)
+	}
+	for id := range ids {
+		return id
+	}
+	return ""
+}
+
 // connectExt dials the fake extension and registers it with the stack's hub
-// through ws.NewClient — the production registration path.
+// through ws.NewClient — the production registration path. The registration
+// is bounded: the connect hook must run detached, after the hub's lock is
+// released, so RegisterClient returning late (or never) is a failure in
+// itself rather than a slow test.
 func (st *leaseStack) connectExt(t *testing.T) {
 	t.Helper()
 	conn, _, err := wslib.Dial(context.Background(), "ws"+strings.TrimPrefix(st.ext.srv.URL, "http"), nil)
@@ -455,7 +648,16 @@ func (st *leaseStack) connectExt(t *testing.T) {
 		t.Fatalf("dial the fake extension: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close(wslib.StatusNormalClosure, "") })
-	ws.NewClient(context.Background(), conn, st.hub)
+	registered := make(chan struct{})
+	go func() {
+		ws.NewClient(context.Background(), conn, st.hub)
+		close(registered)
+	}()
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hub's RegisterClient did not return within 5s: the connect hook must run detached, outside the registration path")
+	}
 
 	deadline := time.Now().Add(5 * time.Second)
 	for !st.srv.IsExtensionConnected() {
@@ -627,6 +829,13 @@ func (st *leaseStack) runCLI(t *testing.T, args ...string) e2eCLIResult {
 	if os.Getenv("HOME") == "" {
 		t.Fatal("HOME is empty: call e2eHome(t) at the start of the test")
 	}
+	return st.cli(args...)
+}
+
+// cli is runCLI's core: the real CLI (cli.Run full path) with -c pointing at
+// the stack's config. Safe to call from another goroutine (no t.Fatal), for
+// invocations a test must run concurrently with its own assertions.
+func (st *leaseStack) cli(args ...string) e2eCLIResult {
 	var out, errOut bytes.Buffer
 	code := cli.Run(append([]string{"-c", st.cfgPath}, args...), &out, &errOut)
 	return e2eCLIResult{code: code, stdout: out.String(), stderr: errOut.String()}
@@ -634,9 +843,12 @@ func (st *leaseStack) runCLI(t *testing.T, args ...string) e2eCLIResult {
 
 // e2eHome isolates HOME for the whole test: token files land in a temp dir
 // and never touch the real home. One call per test — the CLI's token files
-// must persist across its invocations within that test.
+// must persist across its invocations within that test. HB_* / config-path
+// variables are blanked here too (clearLeaseEnv): the CLI loads its config
+// through config.LoadFrom, which applies them over the file.
 func e2eHome(t *testing.T) {
 	t.Helper()
+	clearLeaseEnv(t)
 	t.Setenv("HOME", t.TempDir())
 }
 
@@ -838,8 +1050,6 @@ func leaseLogLines(t *testing.T, c *stderrCapture) []map[string]string {
 // Common assertions
 // ---------------------------------------------------------------------------
 
-var e2eLeaseHeldRe = regexp.MustCompile(`^(?:Error|Warning) \[LEASE_HELD\]: holder=(\S*) purpose=(.*) expires_in_s=(\d+)$`)
-
 // e2eHeldFields matches a complete LEASE_HELD line (error or warning) and
 // returns holder, purpose and expires_in_s.
 func e2eHeldFields(t *testing.T, what, text, severity string) (holder, purpose string, expires int) {
@@ -854,6 +1064,39 @@ func e2eHeldFields(t *testing.T, what, text, severity string) (holder, purpose s
 		t.Fatalf("%s: expires_in_s %q: %v", what, m[3], err)
 	}
 	return m[1], m[2], n
+}
+
+// leaseRequiredText is the strict / advisory "nobody holds" text for a tool.
+func leaseRequiredText(severity, tool string) string {
+	if severity == "Error" {
+		return "Error [LEASE_REQUIRED]: acquire the input lease before " + tool
+	}
+	return "Warning [LEASE_REQUIRED]: the input lease is not held by this session; strict mode would reject " + tool
+}
+
+// e2eLogWant is what one parsed [input_lease] line must say: every one of
+// the seven fields, expires_in_s as an inclusive range.
+type e2eLogWant struct {
+	mode, tool, session, verdict, holder, purpose string
+	expiresMin, expiresMax                        int
+}
+
+// assertLeaseLogLine checks all seven fields of one parsed [input_lease]
+// line against want.
+func assertLeaseLogLine(t *testing.T, idx int, line map[string]string, want e2eLogWant) {
+	t.Helper()
+	for k, w := range map[string]string{
+		"mode": want.mode, "tool": want.tool, "session": want.session,
+		"verdict": want.verdict, "holder": want.holder, "purpose": want.purpose,
+	} {
+		if line[k] != w {
+			t.Errorf("log line %d: %s = %q, want %q (line: %v)", idx, k, line[k], w, line)
+		}
+	}
+	n, err := strconv.Atoi(line["expires_in_s"])
+	if err != nil || n < want.expiresMin || n > want.expiresMax {
+		t.Errorf("log line %d: expires_in_s = %q, want %d..%d", idx, line["expires_in_s"], want.expiresMin, want.expiresMax)
+	}
 }
 
 // switchTabOffText is the switch_tab text under off (and for a holder in
@@ -947,6 +1190,8 @@ func TestE2ETwoSessionsLockDifferentTabsConcurrently(t *testing.T) {
 		t.Errorf("B's get_content text = %q, want its own locked tab's content", out[1].text)
 	}
 	sameTabIDSet(t, "concurrent get_content", frameTabIDs(st.ext.framesSince(before), "get_content"), []int{11, 22})
+	// …and the concurrent get_content calls rode on the same two sessions.
+	st.assertDistinctSessions(t, "get_content", 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -961,21 +1206,8 @@ func TestE2EUnlockedNavigateStaysSessionScoped(t *testing.T) {
 	clientA := newMCPSession(t, st, "e2e-nav-A")
 	clientB := newMCPSession(t, st, "e2e-nav-B")
 
-	var mintedRe = regexp.MustCompile(`\(new tab (\d+)\)`)
-	mintedOf := func(text string) int {
-		m := mintedRe.FindStringSubmatch(text)
-		if m == nil {
-			t.Fatalf("navigate text %q does not report a new tab id", text)
-		}
-		id, err := strconv.Atoi(m[1])
-		if err != nil {
-			t.Fatalf("parsing tab id from %q: %v", text, err)
-		}
-		return id
-	}
-
-	bLast := mintedOf(e2eText(t, e2eCall(t, clientB, "navigate", map[string]any{"url": "https://b.example/1"})))
-	aLast := mintedOf(e2eText(t, e2eCall(t, clientA, "navigate", map[string]any{"url": "https://a.example/1"})))
+	bLast := mintedTabID(t, e2eText(t, e2eCall(t, clientB, "navigate", map[string]any{"url": "https://b.example/1"})))
+	aLast := mintedTabID(t, e2eText(t, e2eCall(t, clientA, "navigate", map[string]any{"url": "https://a.example/1"})))
 	if aLast == bLast {
 		t.Fatalf("the stub minted the same id %d twice", aLast)
 	}
@@ -997,6 +1229,10 @@ func TestE2EUnlockedNavigateStaysSessionScoped(t *testing.T) {
 	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != aLast {
 		t.Errorf("A's get_content hit tab %v on the wire, want [%d]", got, aLast)
 	}
+
+	// Both navigates and both reads really traveled on two sessions.
+	st.assertDistinctSessions(t, "navigate", 2)
+	st.assertDistinctSessions(t, "get_content", 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,6 +1300,10 @@ func TestE2EAdvisoryWarnsAndLogs(t *testing.T) {
 	if n, err := strconv.Atoi(line["expires_in_s"]); err != nil || n <= 0 || n > 120 {
 		t.Errorf("log expires_in_s = %q, want 1..120", line["expires_in_s"])
 	}
+	// The holder and the warned caller were two different real sessions.
+	if ids := st.sessionIDsOf("input_lease_acquire"); len(ids) != 1 || ids[""] || ids[bSession] {
+		t.Fatalf("A's acquire rode on session ids %v while B's switch_tab rode on %q: holder and caller must be different sessions", ids, bSession)
+	}
 
 	// Nobody holds after A releases: the warning flips to LEASE_REQUIRED and
 	// exactly one further line appears.
@@ -1113,21 +1353,23 @@ func TestE2EStrictRejectsNonHolderAndPassesHolder(t *testing.T) {
 	// Nobody holds: LEASE_REQUIRED, zero tool frames, one reject_required line.
 	before := st.ext.frameCount()
 	res := e2eCall(t, clientB, "switch_tab", map[string]any{"tab_id": float64(77)})
-	if got, want := e2eText(t, res), "Error [LEASE_REQUIRED]: acquire the input lease before switch_tab"; got != want {
+	if got, want := e2eText(t, res), leaseRequiredText("Error", "switch_tab"); got != want {
 		t.Errorf("strict switch_tab (nobody holds) = %q, want %q", got, want)
 	}
 	if frames := st.ext.framesSince(before); len(frames) != 0 {
 		t.Errorf("strict rejection put %v on the wire, want nothing", wireMethods(frames))
 	}
+	bSession := st.onlySessionOf(t, "switch_tab", "B's rejected switch_tab")
 	lines := leaseLogLines(t, logC)
-	if len(lines) != 1 || lines[0]["verdict"] != "reject_required" || lines[0]["tool"] != "switch_tab" || lines[0]["holder"] != "" {
-		t.Errorf("strict reject_required log = %v, want exactly one line naming switch_tab with no holder", lines)
+	if len(lines) != 1 {
+		t.Fatalf("after one strict rejection the log holds %d [input_lease] lines (%v), want exactly 1", len(lines), lines)
 	}
+	assertLeaseLogLine(t, 0, lines[0], e2eLogWant{"strict", "switch_tab", bSession, "reject_required", "", "", 0, 0})
 
 	// Unlocked navigate is gated the same way.
 	before = st.ext.frameCount()
 	res = e2eCall(t, clientB, "navigate", map[string]any{"url": "https://strict.example/"})
-	if got, want := e2eText(t, res), "Error [LEASE_REQUIRED]: acquire the input lease before navigate"; got != want {
+	if got, want := e2eText(t, res), leaseRequiredText("Error", "navigate"); got != want {
 		t.Errorf("strict navigate (nobody holds) = %q, want %q", got, want)
 	}
 	if frames := st.ext.framesSince(before); len(frames) != 0 {
@@ -1136,6 +1378,9 @@ func TestE2EStrictRejectsNonHolderAndPassesHolder(t *testing.T) {
 
 	// Someone else holds: LEASE_HELD with the holder's registration.
 	e2eCall(t, clientA, "input_lease_acquire", map[string]any{"holder": "aws-sso", "purpose": "auth"})
+	if ids := st.sessionIDsOf("input_lease_acquire"); len(ids) != 1 || ids[""] || ids[bSession] {
+		t.Fatalf("A's acquire rode on session ids %v (B's is %q): the holder and the caller must be different sessions", ids, bSession)
+	}
 	before = st.ext.frameCount()
 	res = e2eCall(t, clientB, "switch_tab", map[string]any{"tab_id": float64(77)})
 	holder, purpose, expires := e2eHeldFields(t, "strict switch_tab (other holds)", e2eText(t, res), "Error")
@@ -1152,10 +1397,10 @@ func TestE2EStrictRejectsNonHolderAndPassesHolder(t *testing.T) {
 	if len(lines) != 3 {
 		t.Fatalf("after two rejections + the navigate one, the log holds %d lines, want 3", len(lines))
 	}
-	last := lines[2]
-	if last["verdict"] != "reject" || last["holder"] != "aws-sso" || last["tool"] != "switch_tab" {
-		t.Errorf("final strict log line = %v, want verdict=reject holder=aws-sso tool=switch_tab", last)
-	}
+	// All three lines, field by field: the caller's session, the right
+	// tool, and the verdict that matches the rejection the client saw.
+	assertLeaseLogLine(t, 1, lines[1], e2eLogWant{"strict", "navigate", bSession, "reject_required", "", "", 0, 0})
+	assertLeaseLogLine(t, 2, lines[2], e2eLogWant{"strict", "switch_tab", bSession, "reject", "aws-sso", "auth", 1, 120})
 
 	// The holder's own call passes silently: byte-for-byte the off text, no
 	// warning, no further log line, one switch_tab frame.
@@ -1171,6 +1416,9 @@ func TestE2EStrictRejectsNonHolderAndPassesHolder(t *testing.T) {
 	if got := len(leaseLogLines(t, logC)); got != logLen {
 		t.Errorf("the holder's call added %d [input_lease] lines, want 0", got-logLen)
 	}
+	// The two switch_tab callers were two sessions, and the log's session=
+	// named the non-holder each time.
+	st.assertDistinctSessions(t, "switch_tab", 2)
 	logC.stop()
 }
 
@@ -1301,6 +1549,14 @@ func TestE2EStrictNeverRejectsNonForegroundTools(t *testing.T) {
 				}
 				tc.verify(t, text)
 			}
+			// The non-holder's calls all came from ONE session, and under
+			// other-holds it was not the holder's.
+			caller := st.onlySessionOf(t, "get_content", "the non-holder's get_content")
+			if identity == "other-holds" {
+				if ids := st.sessionIDsOf("input_lease_acquire"); len(ids) != 1 || ids[""] || ids[caller] {
+					t.Fatalf("the holder's acquire rode on %v while the non-holder's calls rode on %q", ids, caller)
+				}
+			}
 			// One command frame per cable tool (list_tabs extras from the
 			// active-tab fallback are a different method and checked in the
 			// counts of the tools that need it). lock_tab / unlock_tab are
@@ -1359,6 +1615,8 @@ func TestE2EMixedFlowMCPAcquireCLIAdoptExecRelease(t *testing.T) {
 	if leaseID == "" {
 		t.Fatalf("acquire returned no lease_id: %v", acq)
 	}
+	// A's session: the one the acquire rode on (identity checks below).
+	aSession := st.onlySessionOf(t, "input_lease_acquire", "A's acquire")
 
 	// Adopt must refuse a lease_id that is not the current lease, before any
 	// token file appears (the guard the mutation "adopt does not verify"
@@ -1367,8 +1625,22 @@ func TestE2EMixedFlowMCPAcquireCLIAdoptExecRelease(t *testing.T) {
 	if res.code != 1 {
 		t.Errorf("adopt with a wrong lease_id = exit %d, want 1 (stderr %q)", res.code, res.stderr)
 	}
+	if !strings.Contains(res.stderr, "adopt failed: lease_id is not the current lease (holder=gemini-e2e)") {
+		t.Errorf("adopt with a wrong lease_id printed %q, want the not-the-current-lease reason", res.stderr)
+	}
 	if tokenFileExists(t, tokenFileFor(t, "gemini-e2e")) {
 		t.Error("a refused adopt wrote a token file")
+	}
+
+	// The real lease_id under the WRONG holder name is refused too (§3.2:
+	// adopt registers the lease under <h> only when <h> is its holder) —
+	// before any token file appears, under either name.
+	res = st.runCLI(t, "adopt", "--holder", "gemini-e2e-ghost", "--lease-id", leaseID)
+	if want := `lease: adopt failed: lease holder is "gemini-e2e", want "gemini-e2e-ghost"` + "\n"; res.code != 1 || res.stderr != want {
+		t.Errorf("adopt with the wrong --holder = exit %d, stderr %q, want exit 1 and %q", res.code, res.stderr, want)
+	}
+	if tokenFileExists(t, tokenFileFor(t, "gemini-e2e-ghost")) || tokenFileExists(t, tokenFileFor(t, "gemini-e2e")) {
+		t.Error("an adopt refused for the holder name wrote a token file")
 	}
 
 	// Step 2: CLI adopt with the real lease_id.
@@ -1409,14 +1681,16 @@ func TestE2EMixedFlowMCPAcquireCLIAdoptExecRelease(t *testing.T) {
 	if !strings.Contains(res.stdout, "e2e-exec-ran") {
 		t.Errorf("exec stdout = %q, want the command's output", res.stdout)
 	}
-	renews := 0
-	for _, r := range st.toolReqs("input_lease_renew") {
-		if r.session != "" {
-			renews++ // CLI sessions carry an Mcp-Session-Id too; count all
-		}
+	// Exactly one renew: the one by token BEFORE the command (the command is
+	// instant, so the in-command renewal at ttl/3 — 40s here — never fires).
+	renews := st.toolReqs("input_lease_renew")
+	if len(renews) != 1 {
+		t.Errorf("exec made %d input_lease_renew call(s), want exactly the one before the command", len(renews))
 	}
-	if renews == 0 {
-		t.Error("exec made no input_lease_renew call — it did not renew by token before running")
+	for _, r := range renews {
+		if r.session == "" || r.session == aSession {
+			t.Errorf("exec's renew rode on session %q, want a CLI session distinct from A's", r.session)
+		}
 	}
 
 	// Step 5: MCP release; the strict hook then rejects B again (control).
@@ -1431,10 +1705,6 @@ func TestE2EMixedFlowMCPAcquireCLIAdoptExecRelease(t *testing.T) {
 
 	// Identity separation: the CLI's sessions are different MCP sessions from
 	// A's, and A's session is the one the acquire/release rode on.
-	var aSession string
-	for _, r := range st.toolReqs("input_lease_acquire") {
-		aSession = r.session
-	}
 	cliSessions := map[string]bool{}
 	for _, tool := range []string{"input_lease_status", "input_lease_renew"} {
 		for _, r := range st.toolReqs(tool) {
@@ -1448,6 +1718,17 @@ func TestE2EMixedFlowMCPAcquireCLIAdoptExecRelease(t *testing.T) {
 	}
 	if _, ok := cliSessions[aSession]; ok {
 		t.Errorf("the CLI's calls rode on A's session %q — identity separation broken", aSession)
+	}
+	if cliSessions[""] {
+		t.Error("a CLI call went out without an Mcp-Session-Id")
+	}
+	// Every CLI invocation opens its own session: the four adopt/exec
+	// invocations so far must have ridden on four distinct ones.
+	if len(cliSessions) != 4 {
+		t.Errorf("the CLI's 4 invocations rode on %d distinct sessions %v, want one per invocation", len(cliSessions), cliSessions)
+	}
+	for _, tool := range []string{"input_lease_acquire", "input_lease_release"} {
+		st.assertDistinctSessions(t, tool, 1)
 	}
 	logC.stop()
 }
@@ -1488,6 +1769,13 @@ func TestE2EPureCLILeaseGatesMCPSessions(t *testing.T) {
 		if len(lines) != 1 || lines[0]["verdict"] != "reject" || lines[0]["holder"] != "cli-holder" {
 			t.Fatalf("log = %v, want exactly one reject line naming cli-holder", lines)
 		}
+		// The CLI's lease and the rejected MCP caller are two identities on
+		// the wire: the acquire rode on a CLI session that is not B's.
+		acqSession := st.onlySessionOf(t, "input_lease_acquire", "the CLI acquire")
+		bSession := st.onlySessionOf(t, "switch_tab", "B's switch_tab")
+		if acqSession == bSession {
+			t.Fatalf("the CLI's acquire and B's switch_tab rode on the same session %q", acqSession)
+		}
 
 		// status from an MCP session: the CLI lease is held but NOT the
 		// caller's (session comparison can never match a token identity).
@@ -1502,6 +1790,12 @@ func TestE2EPureCLILeaseGatesMCPSessions(t *testing.T) {
 		}
 		if tokenFileExists(t, tokenFileFor(t, "cli-holder")) {
 			t.Error("release left the token file behind")
+		}
+		// Every CLI invocation is its own MCP session (§3.2): the release
+		// that just worked rode on a session OTHER than the acquire's — it
+		// was the saved token, not a session identity, that authorized it.
+		if ids := st.sessionIDsOf("input_lease_release"); len(ids) != 1 || ids[""] || ids[acqSession] {
+			t.Fatalf("the CLI's release rode on session ids %v; want one new session, distinct from the acquire's %q", ids, acqSession)
 		}
 		text = e2eText(t, e2eCall(t, clientB, "switch_tab", map[string]any{"tab_id": float64(77)}))
 		if want := "Error [LEASE_REQUIRED]: acquire the input lease before switch_tab"; text != want {
@@ -1614,104 +1908,222 @@ func TestE2ESessionlessToolsCallIsRejectedOnTheWire(t *testing.T) {
 // Scenario 8: a locked tab that disappears, over the P2-3 base
 // ---------------------------------------------------------------------------
 
-// TestE2ELockedTabDisappears drives the locked-tab-closed flow end to end
-// (P2-3's headline DoD: "锁定 tab 被关闭后该会话下一次操作不再指向失效 tab"):
-//
-//   - the session's lock confines it to the tab while the tab exists,
-//   - when the extension makes the tab disappear, the caller still sees THAT
-//     call's error (releaseLockIfTabGone returns the response untouched), and
-//     sendCmd releases the session's lock behind it — TAB_CLOSED is not a
-//     definite verdict (tabGoneOnTheWire), so the release goes through the
-//     verification list_tabs, which is visible on the wire,
-//   - the session's NEXT tab-less call no longer targets the vanished tab:
-//     it falls back to list_tabs' active tab,
-//   - the extension (re)connect hook clears the extension's legacy lock with
-//     exactly ONE unlock_tab frame per (re)connect — two connections, two
-//     frames — and nothing else ever sends lock-class frames again
-//     (lock_tab / unlock_tab tool calls cost zero frames).
-func TestE2ELockedTabDisappears(t *testing.T) {
+// doomedLock starts a fresh stack (mode off) and a fresh session that locks
+// tab 22, then registers tab 22 with the stub as a present, inactive tab.
+func doomedLock(t *testing.T, session string) (*leaseStack, *mcpclient.Client) {
+	t.Helper()
 	st := newLeaseStack(t, "off")
-	clientA := newMCPSession(t, st, "e2e-gone-A")
-
-	// The connect hook fired for the initial connection (connectExt waited
-	// for it): exactly one unlock_tab so far.
-	if got := st.unlockFrameCount(); got != 1 {
-		t.Fatalf("after the initial connect the wire holds %d unlock_tab frame(s), want exactly 1 (the P2-3 legacy-lock cleanup)", got)
-	}
-
-	res := e2eCall(t, clientA, "lock_tab", map[string]any{"tab_id": float64(22)})
-	if got, want := e2eText(t, res), "Tab locked: 22. All operations are now confined to this tab. new_tab is disabled; navigate loads URLs inside it."; got != want {
-		t.Fatalf("lock_tab text = %q, want %q", got, want)
+	client := newMCPSession(t, st, session)
+	if got, want := e2eText(t, e2eCall(t, client, "lock_tab", map[string]any{"tab_id": float64(22)})), lockText(22); got != want {
+		t.Fatalf("lock_tab = %q, want %q", got, want)
 	}
 	st.ext.addTab(22, false, "Doomed", "https://doomed.example/")
+	return st, client
+}
 
+// assertGoneCall makes one tab-less get_content by a session whose lock is on
+// the vanished tab 22 and asserts what the caller and the wire see: this
+// call's error (code), the command routed to 22, and — unless code is one of
+// the definite no-such-tab verdicts — the server's list_tabs verification
+// right behind it.
+func assertGoneCall(t *testing.T, st *leaseStack, client *mcpclient.Client, code string, verified bool) {
+	t.Helper()
 	before := st.ext.frameCount()
-	res = e2eCall(t, clientA, "get_content", nil)
-	if got, want := e2eText(t, res), "e2e content of tab 22"; got != want {
-		t.Fatalf("get_content while the tab exists = %q, want %q (the lock confines the session)", got, want)
-	}
-	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 22 {
-		t.Fatalf("get_content frames = %v, want [22]", got)
-	}
-
-	// The extension makes the tab disappear: it is gone from list_tabs and
-	// answers TAB_CLOSED for anything routed to it.
-	st.ext.removeTab(22)
-	before = st.ext.frameCount()
-	res = e2eCall(t, clientA, "get_content", nil)
-	if got, want := e2eText(t, res), "Error [TAB_CLOSED]: Tab 22 is gone"; got != want {
+	if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "Error ["+code+"]: Tab 22 is gone"; got != want {
 		t.Fatalf("get_content after the tab vanished = %q, want %q (the caller sees this call's error)", got, want)
 	}
-	frames := st.ext.framesSince(before)
-	if got := frameTabIDs(frames, "get_content"); len(got) != 1 || got[0] != 22 {
-		t.Fatalf("get_content after the tab vanished hit %v, want [22]", got)
+	want := []string{"get_content tab=22"}
+	if verified {
+		want = append(want, "list_tabs tab=0")
 	}
-	// The failing call triggered the server-side release. TAB_CLOSED is not
-	// one of tabGoneOnTheWire's definite verdicts, so the release verified by
-	// asking the extension for its tab list — one list_tabs round trip right
-	// behind the failing command, before the handler even saw the response.
-	if len(frames) != 2 || frames[0].Method != "get_content" || frames[1].Method != ws.MethodListTabs {
-		t.Fatalf("the vanished-tab call's wire = %s, want get_content tab=22 followed by the release's verification list_tabs", wireMethods(frames))
-	}
+	assertWire(t, "the vanished-tab call", st.ext.framesSince(before), want...)
+}
 
-	// The NEXT tab-less call no longer targets the vanished tab: with the
-	// lock released it falls through to list_tabs' active tab (55).
-	before = st.ext.frameCount()
-	res = e2eCall(t, clientA, "get_content", nil)
-	if got, want := e2eText(t, res), "e2e content of tab 55"; got != want {
-		t.Errorf("the next tab-less call = %q, want %q — the lock must be released once the tab is gone", got, want)
-	}
-	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 55 {
-		t.Errorf("the next tab-less call hit %v, want the active-tab fallback [55]", got)
-	}
+// TestE2ELockedTabDisappears drives P2-3's locked-tab-closed flow end to end
+// (its DoD: "锁定 tab 被关闭后该会话下一次操作不再指向失效 tab") over every
+// verdict of releaseLockIfTabGone:
+//
+//   - the session's lock confines it to the tab while the tab exists;
+//   - when the extension makes the tab disappear, the caller still sees THAT
+//     call's error and sendCmd releases the session's lock behind it —
+//     TAB_CLOSED is not a definite verdict, so the release is verified by one
+//     list_tabs round trip, visible on the wire;
+//   - the next tab-less call no longer targets the vanished tab: the
+//     session's own last tab if it has one, else the active tab;
+//   - the release touches neither the last tab nor another session's lock on
+//     the same tab, survives a failed verification (fail-safe: the lock
+//     stays), needs no round trip for a definite no-such-tab code, and does
+//     not happen while the tab is still listed;
+//   - the extension (re)connect hook clears the extension's legacy lock with
+//     exactly ONE unlock_tab frame per (re)connect, and nothing else ever
+//     sends lock-class frames (TestE2ELockToolCallsCostNoWireFrames).
+func TestE2ELockedTabDisappears(t *testing.T) {
+	t.Run("no last tab: the next call falls back to the active tab", func(t *testing.T) {
+		st, client := doomedLock(t, "e2e-gone-A")
 
-	// Extension (re)connect: drop the connection, let the hub unregister it,
-	// dial again. The connect hook fires once per registration.
-	unlocksBefore := st.unlockFrameCount()
-	st.ext.dropConn()
-	st.waitExtGone(t)
-	st.connectExt(t) // waits for the reconnect hook's unlock_tab
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond) // let a spurious extra frame show itself
-	}
-	if got := st.unlockFrameCount(); got != unlocksBefore+1 {
-		t.Errorf("%d unlock_tab frame(s) crossed the reconnect (%d total), want exactly one more (one per (re)connect)", got-unlocksBefore, got)
-	}
+		// The connect hook fired for the initial connection (connectExt
+		// waited for it): exactly one unlock_tab so far.
+		if got := st.unlockFrameCount(); got != 1 {
+			t.Fatalf("after the initial connect the wire holds %d unlock_tab frame(s), want exactly 1 (the P2-3 legacy-lock cleanup)", got)
+		}
 
-	// The reconnected extension serves the session again; the lock stays
-	// released, so the call still falls back to the active tab.
-	before = st.ext.frameCount()
-	res = e2eCall(t, clientA, "get_content", nil)
-	if got, want := e2eText(t, res), "e2e content of tab 55"; got != want {
-		t.Errorf("get_content after the reconnect = %q, want %q (still no lock)", got, want)
-	}
-	if got := frameTabIDs(st.ext.framesSince(before), "get_content"); len(got) != 1 || got[0] != 55 {
-		t.Errorf("get_content after the reconnect hit %v, want [55]", got)
-	}
-	if st.ext.connectionCount() < 2 {
-		t.Errorf("the fake extension saw %d connection(s), want >=2 (the reconnect really happened)", st.ext.connectionCount())
-	}
+		// While the tab exists the lock confines the session.
+		before := st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 22"; got != want {
+			t.Fatalf("get_content while the tab exists = %q, want %q (the lock confines the session)", got, want)
+		}
+		assertWire(t, "get_content under the lock", st.ext.framesSince(before), "get_content tab=22")
+
+		// The extension makes the tab disappear: gone from list_tabs and
+		// answering TAB_CLOSED for anything routed to it.
+		st.ext.removeTab(22)
+		assertGoneCall(t, st, client, ws.ErrCodeTabClosed, true)
+
+		// The NEXT tab-less call no longer targets the vanished tab: with
+		// no lock and no last tab it falls back to list_tabs' active tab.
+		before = st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 55"; got != want {
+			t.Errorf("the next tab-less call = %q, want %q — the lock must be released once the tab is gone", got, want)
+		}
+		assertWire(t, "the next tab-less call", st.ext.framesSince(before), "list_tabs tab=0", "get_content tab=55")
+
+		// Extension (re)connect: drop the connection, let the hub
+		// unregister it, dial again. The hook fires once per registration.
+		unlocksBefore := st.unlockFrameCount()
+		st.ext.dropConn()
+		st.waitExtGone(t)
+		st.connectExt(t) // waits for the reconnect hook's unlock_tab
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond) // let a spurious extra frame show itself
+		}
+		if got := st.unlockFrameCount(); got != unlocksBefore+1 {
+			t.Errorf("%d unlock_tab frame(s) crossed the reconnect (%d total), want exactly one more (one per (re)connect)", got-unlocksBefore, got)
+		}
+
+		// The reconnected extension serves the session again; the lock
+		// stays released, so the call still falls back to the active tab.
+		before = st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 55"; got != want {
+			t.Errorf("get_content after the reconnect = %q, want %q (still no lock)", got, want)
+		}
+		assertWire(t, "get_content after the reconnect", st.ext.framesSince(before), "list_tabs tab=0", "get_content tab=55")
+
+		if st.ext.connectionCount() < 2 {
+			t.Errorf("the fake extension saw %d connection(s), want >=2 (the reconnect really happened)", st.ext.connectionCount())
+		}
+	})
+
+	t.Run("the last tab survives the release", func(t *testing.T) {
+		st := newLeaseStack(t, "off")
+		b := newMCPSession(t, st, "e2e-gone-last-B")
+		a := newMCPSession(t, st, "e2e-gone-last-A")
+		// B remembers its own new tab; A's later navigate makes A's tab the
+		// active one, so "B's last tab" and "the active tab" differ.
+		bLast := mintedTabID(t, e2eText(t, e2eCall(t, b, "navigate", map[string]any{"url": "https://b.example/"})))
+		aLast := mintedTabID(t, e2eText(t, e2eCall(t, a, "navigate", map[string]any{"url": "https://a.example/"})))
+		if aLast == bLast {
+			t.Fatalf("the stub minted the same id %d twice", aLast)
+		}
+		if got, want := e2eText(t, e2eCall(t, b, "lock_tab", map[string]any{"tab_id": float64(22)})), lockText(22); got != want {
+			t.Fatalf("lock_tab = %q, want %q", got, want)
+		}
+		st.ext.addTab(22, false, "Doomed", "https://doomed.example/")
+		// The lock wins over the remembered tab.
+		before := st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, b, "get_content", nil)), "e2e content of tab 22"; got != want {
+			t.Fatalf("get_content under the lock = %q, want %q", got, want)
+		}
+		assertWire(t, "get_content under the lock", st.ext.framesSince(before), "get_content tab=22")
+
+		st.ext.removeTab(22)
+		assertGoneCall(t, st, b, ws.ErrCodeTabClosed, true)
+		// The lock is gone, the last tab is not: the next call targets B's
+		// own last tab — not the active tab, which is A's.
+		before = st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, b, "get_content", nil)), fmt.Sprintf("e2e content of tab %d", bLast); got != want {
+			t.Errorf("the next tab-less call = %q, want %q (the last tab must survive the release)", got, want)
+		}
+		assertWire(t, "the next tab-less call", st.ext.framesSince(before), fmt.Sprintf("get_content tab=%d", bLast))
+		st.assertDistinctSessions(t, "navigate", 2)
+	})
+
+	t.Run("another session's lock on the same tab survives", func(t *testing.T) {
+		st := newLeaseStack(t, "off")
+		a := newMCPSession(t, st, "e2e-gone-shared-A")
+		b := newMCPSession(t, st, "e2e-gone-shared-B")
+		for _, c := range []*mcpclient.Client{a, b} {
+			if got, want := e2eText(t, e2eCall(t, c, "lock_tab", map[string]any{"tab_id": float64(22)})), lockText(22); got != want {
+				t.Fatalf("lock_tab = %q, want %q", got, want)
+			}
+		}
+		st.assertDistinctSessions(t, "lock_tab", 2)
+		st.ext.addTab(22, false, "Doomed", "https://doomed.example/")
+		st.ext.removeTab(22)
+
+		// A's failing call releases A's lock only.
+		assertGoneCall(t, st, a, ws.ErrCodeTabClosed, true)
+		// B's lock was not touched by it: B's call is still routed to 22
+		// and runs its own verification — that is what releases B.
+		assertGoneCall(t, st, b, ws.ErrCodeTabClosed, true)
+		// Both released now: both fall back to the active tab.
+		for i, c := range []*mcpclient.Client{a, b} {
+			before := st.ext.frameCount()
+			if got, want := e2eText(t, e2eCall(t, c, "get_content", nil)), "e2e content of tab 55"; got != want {
+				t.Errorf("session %d's next call = %q, want %q", i, got, want)
+			}
+			assertWire(t, "session next call", st.ext.framesSince(before), "list_tabs tab=0", "get_content tab=55")
+		}
+	})
+
+	t.Run("a failed verification keeps the lock", func(t *testing.T) {
+		st, client := doomedLock(t, "e2e-gone-verify")
+		st.ext.removeTab(22)
+		st.ext.setListTabsError(true) // the verifier itself is down
+
+		assertGoneCall(t, st, client, ws.ErrCodeTabClosed, true) // verification attempted and failed
+		assertGoneCall(t, st, client, ws.ErrCodeTabClosed, true) // fail-safe: still locked, still routed to 22, verified again
+
+		st.ext.setListTabsError(false)
+		assertGoneCall(t, st, client, ws.ErrCodeTabClosed, true) // now verified: released behind this call
+		before := st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 55"; got != want {
+			t.Errorf("the next tab-less call = %q, want %q (released once the verification could run)", got, want)
+		}
+		assertWire(t, "the next tab-less call", st.ext.framesSince(before), "list_tabs tab=0", "get_content tab=55")
+	})
+
+	t.Run("a definite no-such-tab code releases without a round trip", func(t *testing.T) {
+		st, client := doomedLock(t, "e2e-gone-definite")
+		st.ext.vanishTab(22, ws.ErrCodeTabNotFound)
+		assertGoneCall(t, st, client, ws.ErrCodeTabNotFound, false) // no list_tabs: the code settles it
+		before := st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 55"; got != want {
+			t.Errorf("the next tab-less call = %q, want %q", got, want)
+		}
+		assertWire(t, "the next tab-less call", st.ext.framesSince(before), "list_tabs tab=0", "get_content tab=55")
+	})
+
+	t.Run("a tab still listed keeps the lock", func(t *testing.T) {
+		st, client := doomedLock(t, "e2e-gone-kept")
+		// The tab is still there; this command fails. Verified present →
+		// the lock stays, and the next call is routed to 22 again.
+		st.ext.breakTab(22, ws.ErrCodeTimeout)
+		for i := 0; i < 2; i++ {
+			before := st.ext.frameCount()
+			if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "Error [TIMEOUT]: Tab 22 is not answering"; got != want {
+				t.Fatalf("get_content on a listed but failing tab (call %d) = %q, want %q", i, got, want)
+			}
+			assertWire(t, "listed-but-failing tab call", st.ext.framesSince(before), "get_content tab=22", "list_tabs tab=0")
+		}
+		// The lock still confines the session once the tab answers again.
+		st.ext.repairTab(22)
+		before := st.ext.frameCount()
+		if got, want := e2eText(t, e2eCall(t, client, "get_content", nil)), "e2e content of tab 22"; got != want {
+			t.Errorf("get_content after the tab recovered = %q, want %q (the lock was never released)", got, want)
+		}
+		assertWire(t, "get_content after recovery", st.ext.framesSince(before), "get_content tab=22")
+	})
 }
 
 // TestE2ELockToolCallsCostNoWireFrames pins P2-3's other half end to end:
