@@ -320,6 +320,18 @@ func TestHandlersSendNoLockCommandsOnTheWire(t *testing.T) {
 		}
 	}
 
+	// unlock_tab above ran in a session that had nothing to unlock. The
+	// old extension sync only happened when a lock WAS released, so drive
+	// that branch too: unlock a session that is locked and pin that it
+	// costs no frame at all (pre-P2-3 sent one unlock_tab here).
+	s.setLockedTab("sweep-locked-unlock", 4242)
+	if got := unlockAsText(t, s, leaseSessionCtx(s, "sweep-locked-unlock")); got != "Tab unlocked (was 4242). navigate opens new tabs again." {
+		t.Fatalf("unlock_tab under a lock = %q", got)
+	}
+	if got := s.lockedTab("sweep-locked-unlock"); got != 0 {
+		t.Fatalf("lockedTab(sweep-locked-unlock) = %d, want 0", got)
+	}
+
 	// The exact wire sequence for the 19 calls above: nothing but the
 	// commands themselves (plus the list_tabs fallbacks), never a
 	// lock_tab / unlock_tab frame.
@@ -352,6 +364,9 @@ func TestHandlersSendNoLockCommandsOnTheWire(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("wire sequence for the 19 tools:\n  got  %v\n  want %v", got, want)
 	}
+	// Nothing trails the sequence either: the unlock-under-a-lock call
+	// above (and anything else) put no lock-class frame on the wire.
+	assertNoMoreUnlocks(t, te.frames)
 	// The sweep's lock_tab / unlock_tab pair was pure server-side state: the
 	// lock was really taken, and the unlock cleared its own session's (the
 	// two steps run in different sessions, so nothing else could clear it).
