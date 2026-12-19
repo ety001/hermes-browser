@@ -18,8 +18,8 @@ package mcp
 //
 //   - the request is a POST (GET — the SSE stream — DELETE — the session
 //     termination — and every other verb pass through unread: this is not
-//     an access log, and the P2-8 plan explicitly forbids per-request
-//     logging);
+//     an access log. The P2-8 observation only needs the session ID →
+//     client mapping, and a line per request would be pure volume);
 //   - the body is ONE JSON object (json.Unmarshal — the parse mcp-go's
 //     handlePost applies, so trailing data after the object is "malformed"
 //     here exactly as it is downstream) whose top-level method is
