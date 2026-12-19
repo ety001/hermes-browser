@@ -87,7 +87,7 @@ Hermes Browser 是一个 MCP bridge：让 Hermes Agent 通过 MCP 协议控制�
 
 四个 `input_lease_*` 工具是纯 server 内状态（internal/lease + internal/mcp/lease_tools.go）：不向扩展发任何 WS 命令，扩展断连时仍可用。语义与设计全案见 docs/DESIGN.md §4.3 与 docs/PLAN-INPUT-LEASE.md。
 
-当前 `input_lease.mode` 默认 `off`：无强制检查（前台变更类工具不被拒绝），但工具与 CLI 完全可用；advisory / strict 的强制行为随 PLAN-INPUT-LEASE.md P2 落地。
+当前 `input_lease.mode` 默认 `off`：无强制检查（前台变更类工具不被拒绝），但工具与 CLI 完全可用。advisory / strict 的强制钩子代码已随 PLAN-INPUT-LEASE.md 的 P2-4 落地（`internal/mcp/lease_enforce.go`），把配置的 `mode` 切到 advisory / strict 并重启即生效；44.3 目前仍是 `off`。
 
 | 工具 | 参数 | 成功返回 | 失败返回 |
 |------|------|---------|---------|
@@ -136,7 +136,7 @@ input_lease:
   default_ttl_s: 120            # 未指定 ttl_s 时的租期（秒）
   max_ttl_s: 600                # ttl_s 上限（下限固定 10 秒）
   max_wait_s: 30                # 服务端单次阻塞等待上限（秒，不变量 I7）
-  mode: "off"                   # off | advisory | strict；当前仅 off 生效（强制钩子随 P2 落地）
+  mode: "off"                   # off | advisory | strict；advisory 警告 + 日志、strict 拒绝（钩子已落地，44.3 当前 off）
 ```
 
 - `input_lease` 段可整体省略（含升级前的旧配置文件）：文件里没写的字段、以及整个段不存在，都保留默认值，所以升级前的配置文件原样可用。

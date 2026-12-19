@@ -311,9 +311,7 @@ func leaseToolErr(err error) (*mcplib.CallToolResult, error) {
 func leaseToolResultError(err error) *mcplib.CallToolResult {
 	var he *lease.HeldError
 	if errors.As(err, &he) {
-		return mcplib.NewToolResultText(fmt.Sprintf(
-			"Error [LEASE_HELD]: holder=%s purpose=%s expires_in_s=%d",
-			he.Holder, he.Purpose, he.ExpiresInSecs))
+		return mcplib.NewToolResultText(leaseHeldStatusText("Error", he.Holder, he.Purpose, he.ExpiresInSecs))
 	}
 	if errors.Is(err, lease.ErrNotOwner) {
 		// Drop the "lease not owned by caller: " base the lease package
