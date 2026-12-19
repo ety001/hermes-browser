@@ -595,9 +595,10 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   按 §5.1：`hb` 为 `None` 时跳过租约并记 WARN；在 `close_stale_aws_tabs()` 之前循环 `acquire`（`holder=aws-sso-auth`，`ttl_s=300`，每次 `wait_s=30`，最多 6 次）；仍未取得 → 通知 + exit 1；主循环（L742）顶部每轮 `renew`，得到 `LEASE_NOT_OWNER` → 重取一次，失败 → 中止并通知；`finally`（L1127）best-effort `release`。对 `-32602`（对端是旧 server）按降级处理。
   DoD：`python3 -m py_compile` 通过；失败路径均会走到 release；单次 `hb_tool` 调用不超过 45 秒。
   执行记录（2026-12-19）：脚本在 `ety001/myconfigs` 仓库的 `aws-sso-helper/`（本机 `/data/myconfigs`，`~/.local/bin/sso-443-authorize.py` 是指向它的符号链接）。在该仓库的克隆上走开发 + 审计（gogs 无 PR，审计后 fast-forward 合并并推送，实机工作树 `git pull --ff-only`）：`lease_begin` 在 crossdesk 连接之后、`close_stale_aws_tabs()` 之前；`lease_tick` 在主循环顶部，按 100 秒间隔续租，`LEASE_NOT_OWNER` 重取一次（≤30 秒）失败即中止；`finally` 里 best-effort release 并关闭 hb 会话（DELETE 带鉴权头）；`hb` 为 `None` 时跳过并记 WARN；降级仅限 `-32602 tool not found` 与连接层不可达；另加自检模式 `SSO443_LEASE_ONLY=1`（只跑租约段，不连 crossdesk、不碰前台），供 P1.5-5 在不触发授权的情况下验证。81 个 stdlib unittest（测试进程 HOME 隔离 + 审计钩子守卫，不写真实日志、不联网），43 项变异全部被杀。**与 §5.1 的偏差**：§3.5 提到的 Telegram 通知未做，被占用尽次数时沿用既有 fail-closed 路径（`FAIL` 日志 + 退出 1，由下一轮巡检重试），通知属于 P3；续租遇连接不可达时退避到下一轮而不是每 5 秒重试。遗留的既有行为（未改，README 已写明）：`hb_client_from_config()` 遇 401/403 本来就返回 `None` 并回退旧路径，此时租约随之跳过——与 §5.1"`hb` 为 `None` 时跳过"一致，但与 §3.7"鉴权失败不降级"的字面不同。租约等待最长 180 秒发生在 `authorize()` 的 900 秒 deadline 之前，会把授权页的可用时间压缩约 3 分钟（device code 约 600 秒有效）；只在别的驱动持续占用时发生，失败是 fail-closed。cron 流程下驱动被 SIGTERM 回收时不执行 `finally` 的问题由 P1.5-3b 处理。
-- [ ] **P1.5-3b 驱动被终止时的收尾**（P1.5-5(c) 派生）
+- [x] **P1.5-3b 驱动被终止时的收尾**（P1.5-5(c) 派生）
   `sso-control.sh renew` 用 `systemd-run` 起临时单元（`KillMode=control-group`），helper 退出后驱动收到 SIGTERM；给 `main()` 开头加 SIGTERM → `SystemExit(143)`，让 `finally` 里的 release、crossdesk 断开、hb 关闭照常执行；二次信号不打断收尾；README 与测试同步。
   DoD：`py_compile` 与全部单测通过；真实续期的日志里 acquire / renew / release 三条齐全。
+  执行记录（2026-12-19）：在 `todo/P1.5-3b-sigterm` 分支上开发 + 审计后 fast-forward 合并，master `d0ab9c9` 已推送、实机工作树已更新。处理器装在 `main()` 最开头（自检分支之前），首个 SIGTERM 记 `[lease] 收到 SIGTERM（helper 已退出），执行收尾` 并 `raise SystemExit(143)`；**收尾已经在执行时再收到 SIGTERM 只记日志不抛**（审计用真实信号实验发现开发版本会在这里打断收尾——而生产上 helper 一返回就触发 SIGTERM，此时脚本多半正在收尾）；收尾跑完仍以 143 结束；二次信号靠 `done` 标志 + `SIG_IGN` 双保险。最坏收尾耗时 release 20s + disconnect 30s + hb 关闭 30s ≈ 80 秒，小于 systemd 的 90 秒停止超时。98 个用例（含 1 例用真实信号端到端），变异 25 项 23 杀 2 等价存活。真实验证：自检模式取得租约 3 秒后发真实 SIGTERM → `release ok`、退出 143；09:52 的真实 cron 续期 `acquire ok` → 确认 → `收到 SIGTERM` → `release ok`（同一秒释放）。
 - [x] **P1.5-4 改 skill `gemini-brainstorm-443`**
   按 §5.2：写序列内每条 OS 级命令改为全路径加 `-c` 的 `lease exec --holder gemini-brainstorm --purpose "BS-NNN" -- …`；需要截图（`switch_tab`）的写序列走混合流程（MCP acquire → CLI `adopt` → `exec` → MCP release）；点完发送立即 release；轮询期间不持有；`exec` 退出 75 时轮询 `status`，持有者为 `aws-sso-auth` 时告知用户预计 ≤15 分钟。
   DoD：skill 在 44.3 上完整跑通一轮头脑风暴（含一次带截图的写序列）。
@@ -610,7 +611,8 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
   执行记录（2026-12-19）：(b) 已通过——`test-blocker` 占用期间 BS-002 的读操作（navigate、合成 click、get_field_state、list_tabs）全部正常；第一次 `lease acquire` 退出 75（stderr `Error [LEASE_HELD]: holder=test-blocker …`），未做任何写入，按 30 秒轮询到 `held: false` 后重做写序列成功。
   (a) 已通过（P1.5-3 部署后，08:56–08:59，用驱动的自检模式 `SSO443_LEASE_ONLY=1` 跑真实 server 上的租约段，不触发授权）：CLI `lease acquire --holder test-blocker --ttl 600` 占用后，日志每 30 秒一行 `[lease] acquire 被占（第 N/6 次，wait_s=30）: holder=test-blocker …`（08:56:49 → 08:59:19），累计 180 秒后 `FAIL: 前台租约被占用，已等待约 180 秒，放弃本次续期`，退出 1，未持有故未调用 release；释放后重跑 6 秒内 `acquire ok` / `renew ok` / `release ok` 三条齐全，退出 0。
   (c) 进行中，发现并派生了 **P1.5-3b**：08:50 的第一轮真实续期已按预期在第一个前台动作之前取得租约（`[lease] acquire ok` 紧跟在 crossdesk 连接之后、关闭残留 tab 之前），但没有 release 记录——cron 流程里 helper 一退出，systemd 就按控制组对驱动发 SIGTERM，而脚本没有信号处理，`finally` 不执行；租约只能靠 300 秒 TTL 过期（实测 08:54 仍被上一轮的租约占着，同名的新会话也要等它过期），crossdesk 会话也不会正常断开。P1.5-3b 给 `main()` 加 SIGTERM → `SystemExit(143)` 的处理，使收尾照常执行；部署后以真实续期的日志补 (c) 的 acquire / renew / release 三条记录。
-- [ ] **P1.5-6 文档**
+  (c) 部分完成（2026-12-19 09:52，P1.5-3b 部署后的第一轮真实续期）：`acquire ok`（09:52:46，在第一个前台动作之前）→ 确认 → `收到 SIGTERM，执行收尾` → `release ok`（09:53:36，与被回收同一秒）。这一轮只用了 50 秒，不到 100 秒的续租间隔，所以没有 `renew` 记录；`renew` 要等一轮完整登录（约 4 分钟）的真实续期，届时补记并勾选。租约段的续租路径已由自检模式在真实 server 上验证（08:59:21–26：acquire ok / renew ok / release ok）。
+- [x] **P1.5-6 文档**
   `docs/OPERATIONS.md` §4 由 pgrep 约定改写为租约流程（pgrep 保留为 server 不可用时的兜底）；§5.3 登记 `aws-sso-auth` 与 `gemini-brainstorm` 两个 holder 及各自持有窗口。
 
 ### 11.4 P2 会话隔离与强制
