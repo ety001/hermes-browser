@@ -722,10 +722,12 @@ func TestE2ECLILeaseEdges(t *testing.T) {
 		if res.code != 0 || !strings.Contains(res.stdout, "e2e-long-command-finished") || res.stderr != "" {
 			t.Errorf("exec = exit %d, stdout %q, stderr %q, want exit 0, the command's output and no renewal complaint", res.code, res.stdout, res.stderr)
 		}
-		// Exactly two renews: the one before the command and one while it
-		// ran (the next would be due 3s later; the command ended first).
-		if renews := st.toolReqs("input_lease_renew"); len(renews) != 2 {
-			t.Errorf("exec made %d input_lease_renew call(s), want exactly 2 (before + during the command)", len(renews))
+		// Exactly two renews reached the server: the one before the command
+		// and one while it ran (the next would be due 3s later; the command
+		// ended first). Counted at arrival: a renew whose client gave up on
+		// its answer when the command ended is still a renew that was made.
+		if renews := st.arrivals("input_lease_renew"); renews != 2 {
+			t.Errorf("exec made %d input_lease_renew call(s), want exactly 2 (before + during the command)", renews)
 		}
 		// exec never releases.
 		probe := newMCPSession(t, st, "e2e-cli-edges-probe2")

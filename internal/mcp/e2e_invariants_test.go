@@ -775,9 +775,13 @@ func TestE2EBlockedAcquireNeverWaitsPastMaxWait(t *testing.T) {
 			}
 			out <- outcome{text: strings.Join(parts, "\n"), elapsed: time.Since(started)}
 		}()
-		// Release only once the waiter's acquire has REACHED the server (the
-		// arrival log, not a fixed sleep) — then a short grace for the
-		// handler to park in its wait.
+		// Release once the waiter's acquire has REACHED the server (the
+		// arrival log, not a fixed sleep), plus a short grace so the
+		// handler is parked in its wait when the release lands. The verdict
+		// does not hinge on that grace: a release that arrives before the
+		// waiter parks lets it take the lease on its first check — the same
+		// observable. What it hinges on is the time: a waiter that is NOT
+		// woken by the release sleeps out its whole wait_s.
 		deadline := time.Now().Add(5 * time.Second)
 		for st.arrivals("input_lease_acquire") == acquiresBefore {
 			if time.Now().After(deadline) {

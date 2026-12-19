@@ -2100,14 +2100,19 @@ func TestE2ELockedTabDisappears(t *testing.T) {
 		assertWire(t, "the next tab-less call", st.ext.framesSince(before), "list_tabs tab=0", "get_content tab=55")
 
 		// Extension (re)connect: drop the connection, let the hub
-		// unregister it, dial again. The hook fires once per registration.
+		// unregister it, dial again. The hook fires once per registration,
+		// and connectExt returns only once this reconnect's own unlock_tab
+		// frame has landed. Then a settle window for the NEGATIVE half of
+		// the assertion — "no second frame": a spurious frame would be
+		// asynchronous (a second hook goroutine), so it can only be given
+		// time to show itself; its absence cannot be awaited.
 		unlocksBefore := st.unlockFrameCount()
 		st.ext.dropConn()
 		st.waitExtGone(t)
-		st.connectExt(t) // waits for the reconnect hook's unlock_tab
+		st.connectExt(t) // returns after the reconnect hook's unlock_tab
 		deadline := time.Now().Add(500 * time.Millisecond)
 		for time.Now().Before(deadline) {
-			time.Sleep(20 * time.Millisecond) // let a spurious extra frame show itself
+			time.Sleep(20 * time.Millisecond)
 		}
 		if got := st.unlockFrameCount(); got != unlocksBefore+1 {
 			t.Errorf("%d unlock_tab frame(s) crossed the reconnect (%d total), want exactly one more (one per (re)connect)", got-unlocksBefore, got)
