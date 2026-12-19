@@ -745,6 +745,7 @@ P2 之后的改进建议（不属于本计划的任务）：该脚本给 `get_fi
 - [ ] **P2-9 切 `strict` 与回归冒烟**
   仅改配置为 `mode: strict` 并重启；用双客户端脚本回归 P2-5 的场景，并在 44.3 上实测混合流程（CLI `adopt` 之后 MCP `switch_tab` 不被拒）；回滚方式 = 改回 `advisory` 或 `off`。
   **前提（P2-7 冒烟发现）**：先重启 Hermes 网关，让 44.3 的 MCP 工具清单刷新为 23 个工具。否则 `gemini-brainstorm-443` 拿不到 `input_lease_acquire`，只能走 CLI `lease acquire` 回退，而纯 CLI 租约对任何 MCP 会话都是非持有者——它写序列里的 `switch_tab` 在 strict 下会被拒（advisory 下只是警告，2026-12-20 00:04:18 实测到那一条）。其他经 Hermes 使用 44.3 前台工具的会话同理：strict 生效前确认它们的 skill / 流程已按 §5 接入租约。
+  **前提核实（2026-12-20，用户于 02:28:25 重启网关）**：44.3 的 journal 在 02:28:48 出现 `[session_origin] client=hermes-agent version=0.23.6 from=192.168.44.2`——网关启动后 23 秒即以新会话重连并取得新工具清单；此后 02:55 / 03:26 的两轮 SSO 续期也被来源日志如实归因。sudo 重启遗留的 447 个 root 属主 `.pyc`（skill `hermes-gateway-restart` 坑 4）已当场改回。子代理确认新会话工具清单含四个 `input_lease_*` 后，本前提关闭。
   DoD：44.3 上 strict 生效，两个驱动的正常流程均不受影响。
 
 ### 11.5 P3 可观测与收尾（按需）
