@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,6 +69,27 @@ func NewServer(cfg *config.Config, hub *ws.Hub) *Server {
 		// Through an indirection, so the Manager and the lease tools
 		// always read the same field: swapping s.now moves both clocks.
 		Now: func() time.Time { return s.now() },
+	})
+
+	// P2-3 (docs/PLAN-INPUT-LEASE.md §11.4): the server stopped mirroring
+	// lock_tab / unlock_tab to the extension, so the extension's own
+	// lockedTabID only ever holds what a PRE-P2-3 server wrote there (the
+	// lock handlers used to sync it on every call). Such a stale lock
+	// survives a server upgrade inside the extension's service worker and —
+	// because resolveLockedTab (extension/background.js:304-318) reroutes
+	// every tab_id-less command to it and rejects new_tab with TAB_LOCKED —
+	// silently takes over command routing behind this server's back, state
+	// the server cannot see. Clear it once per (re)connect, best-effort.
+	//
+	// This is the ONLY place in the server that still sends a lock-class
+	// command to the extension, and it only ever clears — never sets.
+	hub.SetOnRegister(func() {
+		// Best-effort by design: result and error are ignored, and a dead
+		// or mute extension just costs this (already detached) hook
+		// goroutine one hub-timeout wait. tabID 0 keeps sendCmd's
+		// lock-release path out of it, and unlock_tab is excluded there
+		// anyway.
+		_, _ = s.sendCmd(context.Background(), ws.MethodUnlockTab, nil, 0)
 	})
 
 	s.mcpS = server.NewMCPServer(
@@ -220,14 +242,91 @@ func (s *Server) storeTabState(sess string, locked, last int) {
 // sendCmd is the single funnel through which this Server sends a command to
 // the Extension (P2-1, docs/PLAN-INPUT-LEASE.md §11.4). It forwards to
 // hub.SendCommand verbatim — no wrapping, rewriting, logging or error
-// handling of its own — so every handler keeps its exact behavior while
-// later phases gain one place to hook (P2-3 clears the session's tab lock
-// on TAB_CLOSED / TAB_NOT_FOUND responses; P2-4 adds the lease hook).
+// handling of its own — so every handler keeps its exact behavior, and later
+// phases find every send in one place (P2-4 will add the lease hook).
 //
-// ctx is accepted for that upcoming work but deliberately unused here: this
-// task is a pure move, and Go permits unused function parameters.
+// P2-3 adds the one piece of behavior the funnel exists for: when a command
+// routed to a specific tab (tabID > 0; tab_id-less commands route nowhere in
+// particular) comes back with the extension's "tab does not exist" verdict
+// (tabGoneOnTheWire) and that tab is still exactly the calling session's
+// lock, the session's lock is dropped — server-side replacement for the
+// extension's own auto-release on tab close (background.js onRemoved), which
+// cannot see the per-session lock. The response itself is returned
+// untouched: the caller still sees this call's error, and only the NEXT
+// operation resolves a live tab.
+//
+// lock_tab / unlock_tab commands themselves never trigger the release, and
+// the connect-time legacy-lock cleanup (NewServer's hook) passes tabID 0,
+// which is excluded too.
 func (s *Server) sendCmd(ctx context.Context, method string, params any, tabID int) (*ws.Response, error) {
-	return s.hub.SendCommand(method, params, tabID)
+	resp, err := s.hub.SendCommand(method, params, tabID)
+	if err == nil && resp != nil && tabID > 0 &&
+		method != ws.MethodLockTab && method != ws.MethodUnlockTab &&
+		tabGoneOnTheWire(resp) {
+		s.clearLockedTabIfEqualTo(sessionID(ctx), tabID)
+	}
+	return resp, err
+}
+
+// extCodeNoTab / extCodeUnknown are extension-side codes that have no
+// constant in internal/ws/protocol.go because the hub itself never sends
+// them — only the extension puts them on the wire (extension/background.js).
+const (
+	extCodeNoTab   = "NO_TAB"
+	extCodeUnknown = "UNKNOWN"
+)
+
+// tabGoneOnTheWire decides whether resp says "the tab this command was
+// routed to does not exist", trusting only verdicts the extension actually
+// emits (docs/PLAN-INPUT-LEASE.md §11.4 P2-3; verified against
+// extension/background.js — the plan's TAB_CLOSED code is never sent):
+//
+//   - TAB_NOT_FOUND and NO_TAB are trusted outright. background.js throws
+//     them only when the routed id is falsy (switch_tab's "tab_id is
+//     required" guard, screenshot/execute_js "requires a tab_id", lock_tab's
+//     "No active tab found"), so behind a non-zero tab_id they cannot occur
+//     today — they are kept because they are the protocol-level "no such
+//     tab" codes (internal/ws/protocol.go) and a future source must not
+//     silently bypass the release.
+//   - For a non-zero id that no longer exists background.js has NO dedicated
+//     code: the chrome.tabs / chrome.scripting rejection (a plain Error
+//     without a code property) falls into the catch-all
+//     `code: err.code || 'UNKNOWN'` (handleBackgroundCommand /
+//     forwardToContentScript), and execute_js's wrapper turns the same
+//     rejection into JS_EXECUTION_ERROR. Both carry Chrome's message "No tab
+//     with id: N.", so the message — not the code alone — is matched;
+//     ordinary script failures (JS_EXECUTION_ERROR) and other unknown
+//     failures (UNKNOWN) then release nothing. The message prefix is
+//     Chrome's English text: on a non-English Chrome this fallback degrades
+//     to "no release" — the pre-P2-3 behavior, fail-safe.
+//
+// TAB_LOCKED / TAB_NOT_VISIBLE (tab exists), ELEMENT_NOT_FOUND, TIMEOUT,
+// NAVIGATION_ERROR and UNKNOWN_METHOD are explicitly not tab-gone.
+func tabGoneOnTheWire(resp *ws.Response) bool {
+	if resp.Status != "error" {
+		return false
+	}
+	switch resp.Code {
+	case ws.ErrCodeTabNotFound, extCodeNoTab:
+		return true
+	case extCodeUnknown, ws.ErrCodeJSExecutionError:
+		return strings.Contains(strings.ToLower(resp.Error), "no tab with id")
+	}
+	return false
+}
+
+// clearLockedTabIfEqualTo releases sess's tab lock when — and only when — it
+// still points at tabID, leaving last and every other session untouched. The
+// compare-and-clear runs inside one withTabState critical section so it can
+// never clobber a lock_tab that a concurrent call of the same session just
+// moved to a different tab.
+func (s *Server) clearLockedTabIfEqualTo(sess string, tabID int) {
+	s.withTabState(sess, func(locked, last int) (int, int) {
+		if locked == tabID {
+			return 0, last
+		}
+		return locked, last
+	})
 }
 
 // getActiveTabID resolves the target tab ID from request arguments, for the
@@ -274,17 +373,31 @@ func (s *Server) getActiveTabID(ctx context.Context, args map[string]any) (int, 
 	}
 
 	// Fallback: query the active tab from the Extension
+	id, _, err := s.activeTabFromExtension(ctx)
+	return id, err
+}
+
+// activeTabFromExtension asks the Extension for its tab list and returns the
+// active entry: its id plus the raw tab map (url/title for callers that show
+// them). It is the ONE place the active tab is parsed — getActiveTabID's
+// fallback and the tab_id-less lock_tab (P2-3) both resolve through it.
+//
+// No usable active entry — list_tabs transport error aside — reads as
+// (0, nil, nil): the status-error and unparseable-data cases are swallowed
+// exactly as getActiveTabID's fallback always did (the caller then routes
+// tab 0), and a transport error is returned unchanged.
+func (s *Server) activeTabFromExtension(ctx context.Context) (int, map[string]any, error) {
 	resp, err := s.sendCmd(ctx, ws.MethodListTabs, nil, 0)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if resp.Status == "error" {
-		return 0, nil
+		return 0, nil, nil
 	}
 
 	tabs, ok := resp.Data.([]any)
-	if !ok || len(tabs) == 0 {
-		return 0, nil
+	if !ok {
+		return 0, nil, nil
 	}
 	for _, t := range tabs {
 		tab, ok := t.(map[string]any)
@@ -293,11 +406,11 @@ func (s *Server) getActiveTabID(ctx context.Context, args map[string]any) (int, 
 		}
 		if active, ok := tab["active"].(bool); ok && active {
 			if id, ok := tab["id"].(float64); ok {
-				return int(id), nil
+				return int(id), tab, nil
 			}
 		}
 	}
-	return 0, nil
+	return 0, nil, nil
 }
 
 func (s *Server) registerTools() {
