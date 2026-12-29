@@ -66,13 +66,14 @@ package mcp
 // lines per session, while 64 runes covers every known driver's name — and
 // from is RemoteAddr without its port, capped at sessionOriginMaxAddrBytes
 // bytes when it is not host:port. One addition to the shared renderer
-// (originEscapeFormatChars): the control and format runes encoding/json
-// leaves raw inside a string literal (bidi overrides, zero-width marks,
-// ESC, DEL) are written as \uXXXX escapes — the decoded value is the same,
-// but no invisible rune can visually reorder the line an operator reads in
-// journalctl. The whole line is ONE Write under sessionOriginLogMu, so
-// concurrent initializes never interleave — the same discipline as the
-// lease verdicts.
+// (escapeLogFormatChars, since P3-5 shared by both log lines and living in
+// lease_enforce.go next to leaseLogValue): the control and format runes
+// encoding/json leaves raw inside a string literal (bidi overrides,
+// zero-width marks, ESC, DEL) are written as \uXXXX escapes — the decoded
+// value is the same, but no invisible rune can visually reorder the line an
+// operator reads in journalctl. The whole line is ONE Write under
+// sessionOriginLogMu, so concurrent initializes never interleave — the same
+// discipline as the lease verdicts.
 //
 // The request body is passed through verbatim: read once (capped at
 // sessionOriginMaxBodyBytes), put back with the consumed bytes prepended to
@@ -87,14 +88,12 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
-	"unicode"
 	"unicode/utf8"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -332,42 +331,10 @@ func sessionOriginLogLine(id, client, version, from string) string {
 		b.WriteByte(' ')
 		b.WriteString(f.key)
 		b.WriteByte('=')
-		b.WriteString(originEscapeFormatChars(leaseLogValue(f.val)))
+		b.WriteString(escapeLogFormatChars(leaseLogValue(f.val)))
 	}
 	b.WriteByte('\n')
 	return b.String()
-}
-
-// originEscapeFormatChars rewrites the control and format runes (Unicode Cc
-// and Cf: bidi overrides, zero-width marks, isolates, ESC, DEL, …) that
-// encoding/json leaves RAW inside a JSON string literal into their \uXXXX
-// escapes (a surrogate pair above the BMP). The decoded value is unchanged —
-// the literal still reads back to the same string — but no invisible rune
-// reaches a terminal, so a clientInfo.name cannot visually reorder the
-// line a P2-8 operator reads in journalctl. A bare token is printable ASCII
-// and never contains such runes; an unquoted rendering is returned as is.
-func originEscapeFormatChars(v string) string {
-	if len(v) < 2 || v[0] != '"' || !strings.ContainsFunc(v, originIsFormatRune) {
-		return v
-	}
-	var b strings.Builder
-	b.Grow(len(v) + 8)
-	for _, r := range v {
-		switch {
-		case r > 0xFFFF && originIsFormatRune(r):
-			r -= 0x10000
-			fmt.Fprintf(&b, `\u%04x\u%04x`, 0xD800+(r>>10), 0xDC00+(r&0x3FF))
-		case originIsFormatRune(r):
-			fmt.Fprintf(&b, `\u%04x`, r)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-func originIsFormatRune(r rune) bool {
-	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r)
 }
 
 // sessionOriginTruncateRunes cuts v to max runes, terminated by "…" — the

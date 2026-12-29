@@ -26,11 +26,15 @@ package mcp
 //   - TestFrontendLeaseLogLines — one [input_lease] line per verdict, none
 //     for off / holder / pre-hook rejections, with the prescribed fields.
 //   - TestFrontendLeaseLogLineFormat, TestFrontendLeaseLogCarriesFreeText,
+//     TestFrontendLeaseLogEscapesBidiAndControlRunes,
 //     TestFrontendLeaseLogIsOneWritePerLine,
 //     TestFrontendLeaseLogConcurrentVerdictsDoNotInterleave — the log line
 //     is machine-parseable (bare or JSON-string values, fixed field order,
-//     explicit "" and 0, 256-rune cap), reaches the writer as ONE Write per
-//     line, and concurrent verdicts never interleave.
+//     explicit "" and 0, 256-rune cap), shows the Cc/Cf control and format
+//     runes a hostile holder/purpose carries only as \uXXXX escapes (P3-5,
+//     the [session_origin] post-processing now shared by both lines),
+//     reaches the writer as ONE Write per line, and concurrent verdicts
+//     never interleave.
 //   - TestFrontendLeaseCallSites — the go/parser guard: checkFrontendLease
 //     is defined once and referenced — as a direct call with the handler's
 //     own ctx and its own tool name, never as a method value — from exactly
@@ -75,6 +79,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	wslib "github.com/coder/websocket"
 
@@ -1759,6 +1764,15 @@ func TestFrontendLeaseLogLineFormat(t *testing.T) {
 		{"non-ASCII is quoted and stays readable", "strict", "switch_tab", "sess-B", "reject",
 			held("AWS续期", "sso@44.3:续期", 5),
 			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder="AWS续期" purpose="sso@44.3:续期" expires_in_s=5` + "\n"},
+		{"a bidi override and zero-width marks come out as \\uXXXX escapes, 中文 stays readable", "strict", "switch_tab", "sess-B", "reject",
+			held("ev\u202Eil\u200Bholder", "目的\u202E改写\u200C藏", 60),
+			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder="ev\u202eil\u200bholder" purpose="目的\u202e改写\u200c藏" expires_in_s=60` + "\n"},
+		{"DEL and U+009B are escaped, never raw Cc bytes", "strict", "switch_tab", "sess-B", "reject",
+			held("del\x7fholder", "csi\u009b31m", 1),
+			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder="del\u007fholder" purpose="csi\u009b31m" expires_in_s=1` + "\n"},
+		{"an astral format rune becomes its surrogate-pair escape", "strict", "switch_tab", "sess-B", "reject",
+			held("a\U0001D173b", "p", 1),
+			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder="a\ud834\udd73b" purpose=p expires_in_s=1` + "\n"},
 		{"HTML characters inside a quoted value are not \\u-escaped", "strict", "switch_tab", "sess-B", "reject",
 			held("h", "<b> & </b>", 1),
 			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=h purpose="<b> & </b>" expires_in_s=1` + "\n"},
@@ -1780,6 +1794,14 @@ func TestFrontendLeaseLogLineFormat(t *testing.T) {
 			}
 			if n := strings.Count(got, "\n"); n != 1 || !strings.HasSuffix(got, "\n") {
 				t.Errorf("line holds %d newlines, want exactly one, terminating the line", n)
+			}
+			// No Cc/Cf rune reaches the stream raw — a bidi override, a
+			// zero-width mark or a C1 byte in holder/purpose must appear
+			// only as its \uXXXX escape text (P3-5).
+			for i, r := range strings.TrimSuffix(got, "\n") {
+				if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+					t.Errorf("raw control/format rune %U at byte %d in the rendered line: %q", r, i, got)
+				}
 			}
 			if len(got) >= 4096 {
 				t.Errorf("line is %d bytes, want < 4096 (PIPE_BUF)", len(got))
@@ -1812,7 +1834,8 @@ func TestFrontendLeaseLogLineFormat(t *testing.T) {
 	for _, v := range []string{
 		"", " ", "  leading and trailing  ", "tab\there", "line\nbreak", "a=b", `quote"`, `back\slash`,
 		"\x00\x01\x1f", "del\x7fchar", "中文", "emoji 🚀", "ideographic space　here", "line sep here",
-		"bidi \u202eoverride", "((()))", "#comment", "%percent%encoded", strings.Repeat("w", 255),
+		"bidi \u202eoverride", "\u009bcsi\u0085nel", "zero\u200bwidth\ufeffmark", "\U0001D173astral\uE0001tag",
+		"((()))", "#comment", "%percent%encoded", strings.Repeat("w", 255),
 	} {
 		line := leaseLogLine("advisory", "new_tab", "s", "warn", held(v, v+" ", 7))
 		m, err := parseLeaseLogLine(strings.TrimSuffix(line, "\n"))
@@ -1882,6 +1905,61 @@ func TestFrontendLeaseLogCarriesFreeText(t *testing.T) {
 	wantTail := `holder="aws-sso \"auth\" = 44.3" purpose="renew\ttokens\nfor profile=admin" expires_in_s=300` + "\n"
 	if !strings.HasSuffix(raw, wantTail) {
 		t.Errorf("log tail = %q, want %q", raw[len(raw)-len(wantTail):], wantTail)
+	}
+}
+
+// TestFrontendLeaseLogEscapesBidiAndControlRunes drives a full verdict for a
+// lease whose holder and purpose carry exactly the runes a hostile client
+// would plant to visually reorder or fake lines in journalctl — a bidi
+// override, zero-width marks, ESC, U+009B, DEL, an astral format rune —
+// alongside ordinary Chinese that must stay readable. P3-5: the rendered
+// line shows every Cc/Cf rune only as its \uXXXX escape (never a raw byte),
+// is still ONE physical line that parses, and the JSON literal decodes back
+// to exactly the strings that went in.
+func TestFrontendLeaseLogEscapesBidiAndControlRunes(t *testing.T) {
+	s, logBuf := leaseEnforceServer(t, "advisory")
+	ext := startEnforceExtension(t)
+	ext.connect(t, s)
+	holder := "ev\u202Eil\u200Bholder"
+	purpose := "目的\u202E改写\x1b[31m\u009b31m\x7f\U0001D173"
+	if _, err := s.leases.Acquire(context.Background(), holder, purpose, "sess-A", 300, 0); err != nil {
+		t.Fatalf("register the lease: %v", err)
+	}
+	caller := leaseSessionCtx(s, "sess-B")
+
+	ext.drain()
+	logBuf.Reset()
+	if _, err := callRegisteredTool(s, caller, "switch_tab", map[string]any{"tab_id": float64(77)}); err != nil {
+		t.Fatalf("switch_tab: %v", err)
+	}
+
+	raw := logBuf.String()
+	if n := strings.Count(raw, "\n"); n != 1 || !strings.HasSuffix(raw, "\n") {
+		t.Fatalf("the verdict took %d physical lines, want exactly one: %q", n, raw)
+	}
+	body := strings.TrimSuffix(raw, "\n")
+	for i, r := range body {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+			t.Errorf("raw control/format rune %U at byte %d in the line: %q", r, i, raw)
+		}
+	}
+	for _, want := range []string{
+		`holder="ev\u202eil\u200bholder"`,
+		`purpose="目的\u202e改写\u001b[31m\u009b31m\u007f\ud834\udd73"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("line %q does not contain the escape rendering %q", raw, want)
+		}
+	}
+	m, err := parseLeaseLogLine(body)
+	if err != nil {
+		t.Fatalf("the line does not parse: %v (%q)", err, raw)
+	}
+	if m["holder"] != holder || m["purpose"] != purpose {
+		t.Errorf("decoded holder=%q purpose=%q, want %q / %q", m["holder"], m["purpose"], holder, purpose)
+	}
+	if m["mode"] != "advisory" || m["verdict"] != "warn" || m["tool"] != "switch_tab" || m["session"] != "sess-B" {
+		t.Errorf("unexpected verdict fields: %v", m)
 	}
 }
 
