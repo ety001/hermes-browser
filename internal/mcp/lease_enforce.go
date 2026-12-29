@@ -60,6 +60,18 @@ package mcp
 //	    longer than leaseLogMaxValueRunes is cut to that many runes and
 //	    terminated by "…".
 //
+// One post-processing step on every value (P3-5, escapeLogFormatChars — the
+// same post-processing the [session_origin] line applies, so identical
+// values render identically on both lines): every control and format rune
+// (Unicode Cc/Cf) still RAW inside the string literal — DEL, the C1 range,
+// bidi overrides U+202E, zero-width marks, isolates, …; encoding/json has
+// already escaped the C0 controls (ESC, NUL, tab, newline) itself — is
+// written as a \uXXXX escape. The literal still decodes to the same value,
+// so the grammar and every machine reader are untouched, but no invisible
+// rune reaches the terminal — holder / purpose are client-controlled text
+// and must not be able to visually reorder the line an operator reads in
+// journalctl. Ordinary non-ASCII (中文, emoji) stays readable as-is.
+//
 // Whatever the values contain, a verdict is one physical line (newlines are
 // escaped) shorter than 4 KiB and reaches the writer in a single Write, so
 // concurrent verdicts never interleave — on a regular file, a pipe
@@ -74,6 +86,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ety001/hermes-browser/internal/lease"
@@ -180,7 +193,12 @@ func (s *Server) logLeaseVerdict(mode, tool, session, verdict string, st lease.S
 
 // leaseLogLine renders one [input_lease] verdict line (format at the top of
 // this file): the prefix and seven key=value tokens in a fixed order, every
-// field always present, terminated by a single newline.
+// field always present, terminated by a single newline. Every value takes
+// the same two steps as the [session_origin] line's fields: leaseLogValue
+// (bare token or JSON string literal) and then escapeLogFormatChars. For
+// mode / tool / verdict (fixed enums), session (a server-minted session ID)
+// and expires_in_s (strconv.Itoa) the escape step is a no-op, but all seven
+// fields walk the one path so the grammar stays single-sourced.
 func leaseLogLine(mode, tool, session, verdict string, st lease.Status) string {
 	fields := []struct{ key, val string }{
 		{"mode", mode},
@@ -197,7 +215,7 @@ func leaseLogLine(mode, tool, session, verdict string, st lease.Status) string {
 		b.WriteByte(' ')
 		b.WriteString(f.key)
 		b.WriteByte('=')
-		b.WriteString(leaseLogValue(f.val))
+		b.WriteString(escapeLogFormatChars(leaseLogValue(f.val)))
 	}
 	b.WriteByte('\n')
 	return b.String()
@@ -225,6 +243,46 @@ func leaseLogValue(v string) string {
 		return `""`
 	}
 	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+// escapeLogFormatChars rewrites the control and format runes (Unicode Cc and
+// Cf: bidi overrides, zero-width marks, isolates, DEL, the C1 range, …) that
+// encoding/json leaves RAW inside a JSON string literal into their \uXXXX
+// escapes (a surrogate pair above the BMP); the C0 controls (ESC, NUL, tab,
+// newline) are already \uXXXX-escaped by encoding/json and never reach this
+// step raw. The decoded value is unchanged — the literal still reads back to
+// the same string — but no invisible rune reaches a terminal, so
+// client-controlled holder / purpose text cannot visually reorder the line
+// an operator reads in journalctl. The [session_origin] line (P2-8a) has run
+// its values through this same post-processing from the start; P3-5 put it
+// here, next to the leaseLogValue renderer both lines share, and pointed
+// leaseLogLine's values at it too, so identical values render
+// byte-identically on both log lines. A bare token is printable ASCII and
+// never contains such runes; an unquoted rendering is returned as is. The
+// step is idempotent — its output holds no Cc/Cf rune, so a second pass is a
+// no-op — and astral NON-format runes (emoji) stay raw.
+func escapeLogFormatChars(v string) string {
+	if len(v) < 2 || v[0] != '"' || !strings.ContainsFunc(v, isLogFormatRune) {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v) + 8)
+	for _, r := range v {
+		switch {
+		case r > 0xFFFF && isLogFormatRune(r):
+			r -= 0x10000
+			fmt.Fprintf(&b, `\u%04x\u%04x`, 0xD800+(r>>10), 0xDC00+(r&0x3FF))
+		case isLogFormatRune(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isLogFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r)
 }
 
 // leaseLogBare reports whether v may be written without quoting.

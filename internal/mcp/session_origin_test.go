@@ -1112,6 +1112,8 @@ func TestSessionOriginHostileClientInfoIsOnePhysicalLine(t *testing.T) {
 		{"invalid UTF-8", "bad\xff\x80utf", "1", "bad\ufffd\ufffdutf", "1", true},
 		{"RTL override, isolate, zero-width space, LRM", "ev\u202Eylma\u2066\u200B\u200F", "1", "ev\u202Eylma\u2066\u200B\u200F", "1", false},
 		{"astral format runes", "a\U000E0001b\U0001D173c", "1", "a\U000E0001b\U0001D173c", "1", false},
+		{"bidi and DEL in version (audit)", "drv", "1\u202E0\x7f\u009b", "drv", "1\u202E0\x7f\u009b", false},
+		{"emoji next to escaped runes (audit)", "drv🚀\u202E", "2😀\u009b", "drv🚀\u202E", "2😀\u009b", false},
 		{"ANSI escape", "\x1b[31mred\x1b[0m", "1", "\x1b[31mred\x1b[0m", "1", false},
 		{"DEL", "a\x7fb", "1", "a\x7fb", "1", false},
 		{"line and paragraph separators", "a\u2028b\u2029c", "1", "a\u2028b\u2029c", "1", false},
@@ -1127,6 +1129,8 @@ func TestSessionOriginHostileClientInfoIsOnePhysicalLine(t *testing.T) {
 		"non-ASCII escaped in the JSON body":           `client="é中" version="é"`,
 		"RTL override, isolate, zero-width space, LRM": `client="ev\u202eylma\u2066\u200b\u200f"`,
 		"astral format runes":                          `client="a\udb40\udc01b\ud834\udd73c"`,
+		"bidi and DEL in version (audit)":              `version="1\u202e0\u007f\u009b"`,
+		"emoji next to escaped runes (audit)":          `client="drv🚀\u202e" version="2😀\u009b"`,
 		"NUL":                                          `client="a\u0000b"`,
 		"invalid UTF-8":                                `client="bad` + "\ufffd\ufffd" + `utf"`,
 	}
