@@ -35,6 +35,9 @@ package mcp
 //     the [session_origin] post-processing now shared by both lines),
 //     reaches the writer as ONE Write per line, and concurrent verdicts
 //     never interleave.
+//   - TestEscapeLogFormatChars — the shared post-processing on its own:
+//     unquoted renderings untouched, every Cc/Cf rune of the Unicode tables
+//     escaped (sweep), astral non-format runes raw, idempotent (audit).
 //   - TestFrontendLeaseCallSites — the go/parser guard: checkFrontendLease
 //     is defined once and referenced — as a direct call with the handler's
 //     own ctx and its own tool name, never as a method value — from exactly
@@ -80,6 +83,7 @@ import (
 	"testing"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	wslib "github.com/coder/websocket"
 
@@ -1773,6 +1777,9 @@ func TestFrontendLeaseLogLineFormat(t *testing.T) {
 		{"an astral format rune becomes its surrogate-pair escape", "strict", "switch_tab", "sess-B", "reject",
 			held("a\U0001D173b", "p", 1),
 			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder="a\ud834\udd73b" purpose=p expires_in_s=1` + "\n"},
+		{"astral NON-format runes (emoji) stay readable next to an escaped format rune (audit)", "strict", "switch_tab", "sess-B", "reject",
+			held("drv🚀\u202E", "step 2😀 \u200B", 1),
+			"[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=\"drv🚀\\u202e\" purpose=\"step 2😀 \\u200b\" expires_in_s=1\n"},
 		{"HTML characters inside a quoted value are not \\u-escaped", "strict", "switch_tab", "sess-B", "reject",
 			held("h", "<b> & </b>", 1),
 			`[input_lease] mode=strict tool=switch_tab session=sess-B verdict=reject holder=h purpose="<b> & </b>" expires_in_s=1` + "\n"},
@@ -1960,6 +1967,92 @@ func TestFrontendLeaseLogEscapesBidiAndControlRunes(t *testing.T) {
 	}
 	if m["mode"] != "advisory" || m["verdict"] != "warn" || m["tool"] != "switch_tab" || m["session"] != "sess-B" {
 		t.Errorf("unexpected verdict fields: %v", m)
+	}
+}
+
+// TestEscapeLogFormatChars pins the shared post-processing of both log lines
+// (P3-5, escapeLogFormatChars) on its own, independently of either line: an
+// unquoted rendering comes back as is (a bare token is printable ASCII and
+// never carries Cc/Cf; the empty string and a lone quote do not panic), every
+// Cc/Cf rune inside a JSON string literal becomes its lower-case \uXXXX
+// escape (a surrogate pair above the BMP), every other rune — including
+// astral non-format runes such as emoji — stays raw, and the step is
+// idempotent: its own output holds no Cc/Cf rune, so a second pass is a no-op
+// (a \u escape can never turn into a \\u double escape). The sweep at the end
+// walks the whole Unicode range, so the escaped set is pinned against the
+// tables, not against whichever runes encoding/json happens to leave raw.
+func TestEscapeLogFormatChars(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"empty", "", ""},
+		{"a lone quote is returned as is", `"`, `"`},
+		{"a bare token is returned as is", "aws-sso-auth", "aws-sso-auth"},
+		{"the empty literal is returned as is", `""`, `""`},
+		{"a literal without control/format runes is returned as is",
+			`"中文 é 🚀 <b>&</b> \"q\""`, `"中文 é 🚀 <b>&</b> \"q\""`},
+		{"encoding/json's own escapes are left alone",
+			"\"a\\nb\\u0001c\\t\\ud834\\udd73\"", "\"a\\nb\\u0001c\\t\\ud834\\udd73\""},
+		{"bidi override and zero-width marks", "\"ev\u202Eil\u200Bholder\"", `"ev\u202eil\u200bholder"`},
+		{"DEL and a C1 control", "\"del\x7f csi\u009b\"", `"del\u007f csi\u009b"`},
+		{"astral format runes become surrogate pairs", "\"a\U0001D173b\U000E0001\"", `"a\ud834\udd73b\udb40\udc01"`},
+		{"an astral non-format rune stays raw", "\"\U0001F680\"", "\"\U0001F680\""},
+		{"an astral non-format rune next to a format rune stays raw (the loop runs)", "\"\U0001F600\u202E\U0001F680\"", "\"\U0001F600\\u202e\U0001F680\""},
+		{"the closing quote survives a trailing format rune", "\"a\u202E\"", `"a\u202e"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := escapeLogFormatChars(c.in)
+			if got != c.want {
+				t.Fatalf("escapeLogFormatChars(%q) =\n%q\nwant\n%q", c.in, got, c.want)
+			}
+			if again := escapeLogFormatChars(got); again != got {
+				t.Errorf("not idempotent: a second pass gave %q, want %q", again, got)
+			}
+		})
+	}
+
+	// Every Cc/Cf rune (the Unicode tables, not the helper's own predicate) is
+	// escaped to exactly the \uXXXX rendering that decodes back to the rune;
+	// a handful of runes from other categories stay raw.
+	isCcOrCf := func(r rune) bool { return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) }
+	escaped := 0
+	for r := rune(0); r <= utf8.MaxRune; r++ {
+		if r >= 0xD800 && r <= 0xDFFF || !isCcOrCf(r) {
+			continue // surrogates are not runes
+		}
+		in := "\"" + string(r) + "\""
+		want := fmt.Sprintf(`"\u%04x"`, r)
+		if r > 0xFFFF {
+			want = fmt.Sprintf(`"\u%04x\u%04x"`, 0xD800+((r-0x10000)>>10), 0xDC00+((r-0x10000)&0x3FF))
+		}
+		got := escapeLogFormatChars(in)
+		if got != want {
+			t.Errorf("rune %U: got %q, want %q", r, got, want)
+			continue
+		}
+		var back string
+		if err := json.Unmarshal([]byte(got), &back); err != nil || back != string(r) {
+			t.Errorf("rune %U: %q does not decode back to the rune (err %v, got %q)", r, got, err, back)
+		}
+		escaped++
+	}
+	if escaped < 200 {
+		t.Errorf("only %d Cc/Cf runes swept, want the whole Cc + Cf tables (65 + ~160)", escaped)
+	}
+	for _, r := range []rune{
+		'a', 'Z', '0', ' ', '"', '\\', '/', 'é', '中', '。', '…',
+		'\u2028', '\u2029', // Zl / Zp: encoding/json escapes them, the helper does not
+		'\uE000', '\uF8FF', '\U0001F600', '\U0010FFFF',
+	} {
+		in := "\"x" + string(r) + "y\""
+		if got := escapeLogFormatChars(in); got != in {
+			t.Errorf("rune %U: got %q, want the literal untouched %q", r, got, in)
+		}
+		// The same rune INSIDE a literal that does get escaped (a format rune
+		// sits next to it, so the loop really runs): still raw.
+		in = "\"x" + string(r) + "\u202Ey\""
+		if got, want := escapeLogFormatChars(in), "\"x"+string(r)+"\\u202ey\""; got != want {
+			t.Errorf("rune %U next to U+202E: got %q, want %q", r, got, want)
+		}
 	}
 }
 
