@@ -55,7 +55,7 @@ ssh crossdesk 'systemctl status hermes-browser --no-pager | head -4; sha256sum /
 
 服务重启后扩展指数退避重连（1s/2s/4s…上限 30s），期间命令报 NO_EXTENSION_CONNECTED，5-10s 自动恢复；`ss -tnp | grep 19876` 看到 ESTAB 即恢复。
 
-### 3.7 租约错误：LEASE_HELD / LEASE_NOT_OWNER / LEASE_REQUIRED（P1 落地；`LEASE_REQUIRED` 与日志行随 P2-4 落地；44.3 自 2026-12-19 23:54 起 `mode=advisory`——只警告、不拒绝）
+### 3.7 租约错误：LEASE_HELD / LEASE_NOT_OWNER / LEASE_REQUIRED（P1 落地；`LEASE_REQUIRED` 与日志行随 P2-4 落地；44.3 自 2026-12-29 14:27 起 `mode=strict`——不持租约即拒绝；2026-12-19～12-29 曾为 advisory）
 
 `LEASE_HELD` / `LEASE_NOT_OWNER` 是 `input_lease_*` 工具返回的文本，`LEASE_REQUIRED` 是强制模式下前台变更工具的返回文本（都是 server 内状态，见 DESIGN.md §4.3），不进 WS 协议层：
 
@@ -84,7 +84,7 @@ ssh crossdesk 'systemctl status hermes-browser --no-pager | head -4; sha256sum /
 
 ## 4. 多任务共存（44.3：Gemini 头脑风暴 × AWS auto auth）
 
-> 2026-12-19 起两套自动化都通过**前台输入租约**仲裁（设计与接入规范见 [docs/PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) §3、§5）。进程探测（pgrep）降为 server 不可用时的兜底。`mode` 目前是 `advisory`（2026-12-19 23:54 起，PLAN 的 P2-7）：不持租约的会话调用前台工具照常执行，但结果末尾追加 `Warning [LEASE_REQUIRED]` / `Warning [LEASE_HELD]`，server 日志留一行 `[input_lease]`；strict 拒绝要等观察 ≥1 周后切换（P2-9，见下文"44.3 当前部署状态"）。
+> 2026-12-19 起两套自动化都通过**前台输入租约**仲裁（设计与接入规范见 [docs/PLAN-INPUT-LEASE.md](PLAN-INPUT-LEASE.md) §3、§5）。进程探测（pgrep）降为 server 不可用时的兜底。`mode` 现为 `strict`（2026-12-29 14:27 起，PLAN 的 P2-9）：不持租约的会话调用前台变更工具会被拒（`Error [LEASE_*]`，被拒调用零线缆命令），持有者照常；advisory 时代（2026-12-19 23:54 ～ 2026-12-29 14:27）只追加 `Warning [LEASE_*]` 并留一行 `[input_lease]` 日志。经 Hermes 使用 44.3 前台工具的会话都必须按 PLAN §5 接入租约（MCP `input_lease_acquire` → CLI `lease adopt` 混合流程）。
 
 44.3 上跑着两套自动化，共享同一个 Chrome、同一个扩展、同一个 MCP server。凡是会动前台的动作（OS 级键鼠输入、切换可见 tab）都必须在持有租约时进行；读操作与轮询不需要租约。
 
@@ -140,11 +140,11 @@ ssh crossdesk '/root/Apps/hermes-browser/hermes-browser -c /root/Apps/hermes-bro
 
 strict 下"纯 CLI 取得的租约对任何 MCP 会话都算非持有者"——同一 agent 混用 MCP 与 CLI 时必须按 PLAN-INPUT-LEASE.md §3.2 的混合流程（MCP acquire → CLI `lease adopt`）走，否则 MCP 侧的前台调用会被拒。
 
-### 44.3 当前部署状态（2026-12-20）
+### 44.3 当前部署状态（2026-12-29）
 
-以 PLAN-INPUT-LEASE.md 的 P2-7 / P2-8a 执行记录为准：44.3 运行的是 master `79896cc` 的构建（2026-12-20 01:43 部署，sha256 `9a3a2162…`；P2-7 于 2026-12-19 23:54 首次部署的是 `850f2c9`），`deploy.yaml` 的 `input_lease` 段只有 `mode: advisory`（其余三个键取默认值；部署前的配置备份为 `configs/deploy.yaml.p2bak`，旧二进制的备份为 `hermes-browser.bak-20261219-2354`）。该构建含 P2-1～P2-5 与 P2-8a（会话来源日志）：tab lock 按 MCP 会话隔离、server 不再向扩展同步 lock、强制钩子在 advisory 下生效。所以 44.3 当前**只警告、不拒绝**：不持租约的会话调用前台工具照常执行，结果末尾追加 `Warning [LEASE_*]`，并在 server 日志留一行 `[input_lease]`（P2-7 的生产探针与两套驱动的冒烟都实测过，见 PLAN）。观察 ≥1 周（P2-8）后切 `strict` 属于 P2-9，**尚未执行**。
+以 PLAN-INPUT-LEASE.md 的 P2-9 / P3-5 执行记录为准：44.3 运行的是 master `9969901` 的构建（2026-12-29 14:27 部署，sha256 `071340ea…`），含 P0～P3-5 全部改动；`deploy.yaml` 的 `input_lease.mode: strict`（其余三个键取默认值）。P2-9 部署前的备份：配置 `configs/deploy.yaml.p2bak`（advisory 版），旧二进制 `hermes-browser.bak-20261229-1427`（即 P2-8a 的 `79896cc` advisory 构建；更早的备份 `bak-20261218` / `bak-20261219-0712` / `bak-20261219-2354` / `bak-20261220-0143` 仍在）。生效探针 17/17 全过（无人持有拒 / 持有者放行 / 他人持有拒 / 混合流程 adopt+exec / 后台通道豁免 / 释放后恢复拒绝），SSO 续期驱动与头脑风暴（BS-004-smoke-strict）两轮冒烟零拒绝。巡检 cron 继续运行：strict 下 `[input_lease]` 的 `verdict=reject*` 行属**已生效的拦截**，仍按异常告警（有人试图绕过租约就该知道）。
 
-### 切换强制模式的操作步骤（备查；`advisory` 已于 2026-12-19 随 P2-7 执行，`strict` 待 P2-9）
+### 切换强制模式的操作步骤（备查；`advisory` 已于 2026-12-19 随 P2-7 执行，`strict` 已于 2026-12-29 随 P2-9 执行）
 
 0. 前提一：44.3 已换上含 P2-4 强制钩子的构建——2026-12-19 起已满足（见上一小节）；更早的 `129cc90` 构建只校验 `mode` 的取值，没有代码读取它，在它上面只改 `mode` 并重启**不会**有任何强制效果。
    前提二（切 `strict` 时）：先重启 Hermes 网关，让 44.3 的 MCP 工具清单刷新为 23 个工具（工具清单不会随 server 升级自动刷新）。否则 `gemini-brainstorm-443` 拿不到 `input_lease_acquire`，只能走 CLI `lease acquire` 回退，而纯 CLI 租约对任何 MCP 会话都是非持有者——它写序列里的 `switch_tab` 在 strict 下会被拒（advisory 下只是警告；2026-12-20 00:04:18 实测到这一条）。其他经 Hermes 使用 44.3 前台工具的会话同理，strict 生效前确认它们已按 PLAN §5 接入租约。
