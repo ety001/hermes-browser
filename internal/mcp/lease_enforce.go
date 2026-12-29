@@ -62,13 +62,14 @@ package mcp
 //
 // One post-processing step on every value (P3-5, escapeLogFormatChars — the
 // same post-processing the [session_origin] line applies, so identical
-// values render identically on both lines): the control and format runes
-// (Unicode Cc/Cf — bidi overrides U+202E, zero-width marks, isolates, ESC,
-// DEL, …) that encoding/json leaves RAW inside a string literal are written
-// as \uXXXX escapes. The literal still decodes to the same value, so the
-// grammar and every machine reader are untouched, but no invisible rune
-// reaches the terminal — holder / purpose are client-controlled text and
-// must not be able to visually reorder the line an operator reads in
+// values render identically on both lines): every control and format rune
+// (Unicode Cc/Cf) still RAW inside the string literal — DEL, the C1 range,
+// bidi overrides U+202E, zero-width marks, isolates, …; encoding/json has
+// already escaped the C0 controls (ESC, NUL, tab, newline) itself — is
+// written as a \uXXXX escape. The literal still decodes to the same value,
+// so the grammar and every machine reader are untouched, but no invisible
+// rune reaches the terminal — holder / purpose are client-controlled text
+// and must not be able to visually reorder the line an operator reads in
 // journalctl. Ordinary non-ASCII (中文, emoji) stays readable as-is.
 //
 // Whatever the values contain, a verdict is one physical line (newlines are
@@ -245,18 +246,21 @@ func leaseLogValue(v string) string {
 }
 
 // escapeLogFormatChars rewrites the control and format runes (Unicode Cc and
-// Cf: bidi overrides, zero-width marks, isolates, ESC, DEL, …) that
+// Cf: bidi overrides, zero-width marks, isolates, DEL, the C1 range, …) that
 // encoding/json leaves RAW inside a JSON string literal into their \uXXXX
-// escapes (a surrogate pair above the BMP). The decoded value is unchanged —
-// the literal still reads back to the same string — but no invisible rune
-// reaches a terminal, so client-controlled holder / purpose text cannot
-// visually reorder the line an operator reads in journalctl. The
-// [session_origin] line (P2-8a) has run its values through this same
-// post-processing from the start; P3-5 put it here, next to the leaseLogValue
-// renderer both lines share, and pointed leaseLogLine's values at it too, so
-// identical values render byte-identically on both log lines. A bare token is
-// printable ASCII and never contains such runes; an unquoted rendering is
-// returned as is.
+// escapes (a surrogate pair above the BMP); the C0 controls (ESC, NUL, tab,
+// newline) are already \uXXXX-escaped by encoding/json and never reach this
+// step raw. The decoded value is unchanged — the literal still reads back to
+// the same string — but no invisible rune reaches a terminal, so
+// client-controlled holder / purpose text cannot visually reorder the line
+// an operator reads in journalctl. The [session_origin] line (P2-8a) has run
+// its values through this same post-processing from the start; P3-5 put it
+// here, next to the leaseLogValue renderer both lines share, and pointed
+// leaseLogLine's values at it too, so identical values render
+// byte-identically on both log lines. A bare token is printable ASCII and
+// never contains such runes; an unquoted rendering is returned as is. The
+// step is idempotent — its output holds no Cc/Cf rune, so a second pass is a
+// no-op — and astral NON-format runes (emoji) stay raw.
 func escapeLogFormatChars(v string) string {
 	if len(v) < 2 || v[0] != '"' || !strings.ContainsFunc(v, isLogFormatRune) {
 		return v
